@@ -1,0 +1,17 @@
+livekit-agents
+livekit-plugins-google
+livekit-plugins-noise-cancellation
+asyncpg
+httpx
+tavily-python
+python-dotenv
+psutil
+pyautogui
+pywinauto
+playwright
+beautifulsoup4
+screen-brightness-control
+google-genai
+pgvector
+opencv-python
+numpy

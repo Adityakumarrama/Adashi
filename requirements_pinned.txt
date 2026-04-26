@@ -1,0 +1,4 @@
+livekit-agents==1.0.8
+livekit-plugins-openai==1.0.4
+livekit-plugins-silero==1.0.3
+livekit-plugins-google

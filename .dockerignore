@@ -1,0 +1,17 @@
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+.venv/
+venv/
+frontend/node_modules/
+frontend/.next/
+models/
+whatsapp_data/
+.git/
+.gitignore
+.env
+.env.*
+adashi.log
+adashi_agent.log
