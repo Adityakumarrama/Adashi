@@ -1,7 +1,6 @@
-import { NextResponse } from "next/server";
-import { getServerDbPool } from "@/lib/serverDb";
+import { NextRequest, NextResponse } from "next/server";
 import { hasValidOpsSession, isSameOriginRequest } from "@/lib/apiSecurity";
-import { NextRequest } from "next/server";
+import { getServerDbPool } from "@/lib/serverDb";
 
 const INTERVAL_MINUTES_MAP: Record<string, number> = {
   "5m": 5,
@@ -115,12 +114,8 @@ export async function GET(request: NextRequest) {
       memoryEntityStats: memoryEntityStats.rows,
     });
   } catch (error) {
-    return NextResponse.json(
-      {
-        error: "Failed to fetch ops summary",
-        details: error instanceof Error ? error.message : "unknown_error",
-      },
-      { status: 500 }
-    );
+    // Database errors can name tables, hosts or users; keep them server-side.
+    console.error("Ops summary query failed:", error instanceof Error ? error.message : error);
+    return NextResponse.json({ error: "Failed to fetch ops summary" }, { status: 500 });
   }
 }

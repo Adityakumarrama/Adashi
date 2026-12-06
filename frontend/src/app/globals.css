@@ -1,11 +1,6 @@
-/* ═══════════════════════════════════════════════════════════════
-   ADASHI — Command Center Dashboard Design System
-   Inspired by: Futuristic Data Visualization HUD
-   ═══════════════════════════════════════════════════════════════ */
+/* Adashi dashboard styles */
 
-@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;500;600;700;800;900&family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@300;400;500&display=swap');
-
-/* ── Root Variables ── */
+/* Root variables */
 :root {
   --bg-void: #020510;
   --bg-primary: #040816;
@@ -53,12 +48,12 @@
   --radius-lg: 12px;
   --radius-full: 9999px;
 
-  --font-display: 'Orbitron', sans-serif;
-  --font-body: 'Inter', sans-serif;
-  --font-mono: 'JetBrains Mono', monospace;
+  --font-display: var(--font-orbitron), sans-serif;
+  --font-body: var(--font-inter), sans-serif;
+  --font-mono: var(--font-jetbrains-mono), monospace;
 }
 
-/* ── Reset ── */
+/* Reset */
 *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
 
 html, body {
@@ -74,9 +69,7 @@ html, body {
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: rgba(0, 170, 255, 0.15); border-radius: 8px; }
 
-/* ═══════════════════════════════════════════════════════════════
-   BACKGROUND FX — Grid + Radial Glow + Scanline
-   ═══════════════════════════════════════════════════════════════ */
+/* Background: grid, radial glow, scanline */
 
 body::before {
   content: '';
@@ -122,9 +115,7 @@ body::after {
   100% { top: 100vh; opacity: 0; }
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   DASHBOARD GRID LAYOUT
-   ═══════════════════════════════════════════════════════════════ */
+/* Dashboard grid layout */
 
 .dashboard {
   position: relative;
@@ -139,9 +130,7 @@ body::after {
   gap: 0;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   HEADER BAR
-   ═══════════════════════════════════════════════════════════════ */
+/* Header bar */
 
 .header {
   grid-area: header;
@@ -295,9 +284,7 @@ body::after {
   background: rgba(255, 71, 87, 0.1);
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   PANEL BASE COMPONENT
-   ═══════════════════════════════════════════════════════════════ */
+/* Panel base component */
 
 .panel {
   position: relative;
@@ -363,9 +350,7 @@ body::after {
   background: linear-gradient(90deg, var(--border-panel), transparent);
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   LEFT SIDEBAR
-   ═══════════════════════════════════════════════════════════════ */
+/* Left sidebar */
 
 .sidebar-left {
   grid-area: left;
@@ -434,73 +419,7 @@ body::after {
   color: var(--text-bright);
 }
 
-/* Horizontal bar indicators */
-.bar-indicator {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.bar-indicator__label {
-  font-size: 10px;
-  color: var(--text-secondary);
-  min-width: 70px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.bar-indicator__track {
-  flex: 1;
-  height: 4px;
-  background: rgba(0, 100, 200, 0.1);
-  border-radius: 2px;
-  overflow: hidden;
-}
-
-.bar-indicator__fill {
-  height: 100%;
-  border-radius: 2px;
-  background: linear-gradient(90deg, var(--blue), var(--blue-vivid));
-  transition: width 0.6s ease;
-  box-shadow: 0 0 6px var(--blue-glow);
-}
-
-.bar-indicator__value {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--blue-vivid);
-  min-width: 36px;
-  text-align: right;
-}
-
-/* Mini sparkline (CSS bars) */
-.sparkline {
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 40px;
-  padding-top: 4px;
-}
-
-.sparkline__bar {
-  flex: 1;
-  background: linear-gradient(to top, var(--blue), var(--blue-vivid));
-  border-radius: 1px 1px 0 0;
-  min-height: 2px;
-  opacity: 0.7;
-  transition: height 0.3s ease;
-}
-
-.sparkline__bar:hover {
-  opacity: 1;
-  box-shadow: 0 0 4px var(--blue-glow);
-}
-
-/* ═══════════════════════════════════════════════════════════════
-   CENTER AREA
-   ═══════════════════════════════════════════════════════════════ */
+/* Center area */
 
 .center-area {
   grid-area: center;
@@ -520,9 +439,7 @@ body::after {
   min-height: 0;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   GLOBE ORB — Replaces the globe from reference
-   ═══════════════════════════════════════════════════════════════ */
+/* Globe orb */
 
 .globe {
   position: relative;
@@ -766,9 +683,7 @@ body::after {
   50% { transform: scale(1.04); }
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   CHAT / TRANSCRIPT PANEL
-   ═══════════════════════════════════════════════════════════════ */
+/* Chat / transcript panel */
 
 .chat-panel {
   width: 100%;
@@ -833,9 +748,7 @@ body::after {
   opacity: 0.8;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   TEXT INPUT BAR
-   ═══════════════════════════════════════════════════════════════ */
+/* Text input bar */
 
 .text-input-bar {
   width: 100%;
@@ -910,9 +823,7 @@ body::after {
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* ═══════════════════════════════════════════════════════════════
-   RIGHT SIDEBAR
-   ═══════════════════════════════════════════════════════════════ */
+/* Right sidebar */
 
 .sidebar-right {
   grid-area: right;
@@ -1073,88 +984,13 @@ body::after {
   box-shadow: 0 0 4px var(--blue-glow);
 }
 
-/* Donut chart (CSS only) */
-.donut-chart {
-  width: 80px;
-  height: 80px;
-  border-radius: 50%;
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.donut-chart__center {
-  position: absolute;
-  width: 50px;
-  height: 50px;
-  background: var(--bg-panel);
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-}
-
-.donut-chart__number {
-  font-family: var(--font-mono);
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--text-bright);
-}
-
-.donut-chart__label {
-  font-size: 7px;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-
-/* Donut legend */
-.donut-legend {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.donut-legend__item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 10px;
-  color: var(--text-secondary);
-}
-
-.donut-legend__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.donut-legend__value {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--text-bright);
-  margin-left: auto;
-}
-
-/* Donut + Legend wrapper */
-.donut-row {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
 /* User info */
 .user-info { display: flex; flex-direction: column; gap: 4px; }
 .user-info__row { display: flex; justify-content: space-between; font-size: 11px; }
 .user-info__label { color: var(--text-muted); font-size: 10px; }
 .user-info__value { color: var(--blue-vivid); font-family: var(--font-mono); font-size: 10px; }
 
-/* ═══════════════════════════════════════════════════════════════
-   CONNECT SCREEN
-   ═══════════════════════════════════════════════════════════════ */
+/* Connect screen */
 
 .connect-screen {
   display: flex;
@@ -1223,9 +1059,7 @@ body::after {
   cursor: not-allowed;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   ANIMATIONS & UTILITIES
-   ═══════════════════════════════════════════════════════════════ */
+/* Animations & utilities */
 
 @keyframes fadeIn {
   from { opacity: 0; }
@@ -1237,7 +1071,7 @@ body::after {
   to { opacity: 1; transform: translateY(0); }
 }
 
-/* ── Responsive ── */
+/* Responsive */
 @media (max-width: 1024px) {
   .dashboard {
     grid-template-columns: 1fr;

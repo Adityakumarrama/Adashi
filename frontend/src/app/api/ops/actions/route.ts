@@ -1,32 +1,35 @@
-import { NextResponse } from "next/server";
-import { getServerDbPool } from "@/lib/serverDb";
+import { NextRequest, NextResponse } from "next/server";
 import { hasValidOpsSession, isSameOriginRequest } from "@/lib/apiSecurity";
-import { NextRequest } from "next/server";
+import { getServerDbPool } from "@/lib/serverDb";
+
+const ALLOWED_STATUSES = new Set(["accepted", "dismissed", "executed"]);
 
 export async function PATCH(request: NextRequest) {
   if (!isSameOriginRequest(request)) {
     return NextResponse.json({ error: "Cross-origin request rejected." }, { status: 403 });
   }
-
   if (!hasValidOpsSession(request)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  let body: { actionId?: unknown; status?: unknown };
   try {
-    const body = await request.json();
-    const actionId = Number(body?.actionId);
-    const status = String(body?.status || "").toLowerCase();
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Body must be JSON" }, { status: 400 });
+  }
 
-    if (!Number.isFinite(actionId)) {
-      return NextResponse.json({ error: "actionId must be a number" }, { status: 400 });
-    }
+  const actionId = body?.actionId;
+  const status = body?.status;
+  if (typeof actionId !== "number" || !Number.isSafeInteger(actionId) || actionId <= 0) {
+    return NextResponse.json({ error: "actionId must be a positive integer" }, { status: 400 });
+  }
+  if (typeof status !== "string" || !ALLOWED_STATUSES.has(status)) {
+    return NextResponse.json({ error: "Invalid status" }, { status: 400 });
+  }
 
-    if (!["accepted", "dismissed", "executed"].includes(status)) {
-      return NextResponse.json({ error: "Invalid status" }, { status: 400 });
-    }
-
-    const pool = getServerDbPool();
-    const result = await pool.query(
+  try {
+    const result = await getServerDbPool().query(
       `
       UPDATE predicted_actions
       SET status = $2
@@ -35,19 +38,12 @@ export async function PATCH(request: NextRequest) {
       `,
       [actionId, status]
     );
-
     if (result.rowCount === 0) {
       return NextResponse.json({ error: "Action not found" }, { status: 404 });
     }
-
     return NextResponse.json({ ok: true, action: result.rows[0] });
   } catch (error) {
-    return NextResponse.json(
-      {
-        error: "Failed to update action",
-        details: error instanceof Error ? error.message : "unknown_error",
-      },
-      { status: 500 }
-    );
+    console.error("Updating predicted action failed:", error instanceof Error ? error.message : error);
+    return NextResponse.json({ error: "Failed to update action" }, { status: 500 });
   }
 }

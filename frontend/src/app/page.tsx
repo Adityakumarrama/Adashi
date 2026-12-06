@@ -12,7 +12,7 @@ import {
 import { Track, LocalParticipant } from "livekit-client";
 import AudioVisualizer from "@/components/AudioVisualizer";
 
-/* ─────────────── Types ─────────────── */
+/* Types */
 
 interface ConnectionDetails {
   serverUrl: string;
@@ -85,7 +85,7 @@ function sanitizeUiText(input: unknown): string {
 
 type AgentState = "idle" | "listening" | "thinking" | "speaking";
 
-/* ─────────────── Globe Orb Component ─────────────── */
+/* Globe orb component */
 
 function GlobeOrb({ state }: { state: AgentState }) {
   const labels: Record<AgentState, string> = {
@@ -134,7 +134,7 @@ function GlobeOrb({ state }: { state: AgentState }) {
   );
 }
 
-/* ─────────────── Main Page ─────────────── */
+/* Main page */
 
 export default function Home() {
   const [connectionDetails, setConnectionDetails] =
@@ -200,9 +200,7 @@ export default function Home() {
   );
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   DASHBOARD LAYOUT (Active Room)
-   ═══════════════════════════════════════════════════════════════ */
+/* Dashboard layout (active room) */
 
 function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
   const voiceAssistant = useVoiceAssistant();
@@ -308,7 +306,7 @@ function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
         segMeta.id ||
         `${segMeta.firstReceivedTime ?? Date.now()}-${safeSegmentText.slice(0, 20)}`;
       if (processedSegments.current.has(segId)) continue;
-      
+
       // Cleanup to prevent unbounded growth of processed segments history
       if (processedSegments.current.size > 1000) {
         processedSegments.current.clear();
@@ -347,7 +345,7 @@ function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
           const segId = `data-${Date.now()}-${Math.random()}`;
           const msg: ChatMessage = {
             id: segId,
-            role: data.role || "agent",
+            role: data.role === "user" ? "user" : "agent",
             text: safeDataText,
             timestamp: Date.now(),
           };
@@ -433,7 +431,7 @@ function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
     } catch { setScreenSharing(false); }
   }, [room, screenSharing]);
 
-  // Screen context uplink for Adashi Lens integration
+  // While sharing, tell the agent every 5s that a screen share is live.
   useEffect(() => {
     if (!room || !screenSharing) return;
 
@@ -514,16 +512,11 @@ function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
     [sendText]
   );
 
-  // Sparkline data (simulated activity)
-  const sparkData = useRef(
-    Array.from({ length: 24 }, () => Math.random() * 0.6 + 0.1)
-  );
-
   return (
     <>
       <div className="scanline" />
       <div className="dashboard">
-        {/* ───── HEADER ───── */}
+        {/* Header */}
         <header className="header">
           <div className="header__left">
             <div className="header__brand">
@@ -561,18 +554,13 @@ function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
           </div>
         </header>
 
-        {/* ───── LEFT SIDEBAR ───── */}
+        {/* Left sidebar */}
         <div className="sidebar-left">
           {/* Big stat */}
           <div className="panel">
             <div className="big-stat">
               <div className="big-stat__number">{opsSummary ? opsSummary.totalEvents.toLocaleString() : messageCount.toLocaleString()}</div>
               <div className="big-stat__label">Runtime Events</div>
-            </div>
-            <div className="stat-row">
-              <span className="stat-row__icon">🛠</span>
-              <span className="stat-row__label">Tools Available</span>
-              <span className="stat-row__value">18</span>
             </div>
             <div className="stat-row">
               <span className="stat-row__icon">⚡</span>
@@ -586,7 +574,7 @@ function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
             </div>
             <div className="stat-row">
               <span className="stat-row__icon">🧠</span>
-              <span className="stat-row__label">Memory 2.0</span>
+              <span className="stat-row__label">Memory</span>
               <span className="stat-row__value" style={{ color: "var(--green)" }}>
                 {opsSummary ? "ACTIVE" : "BOOTING"}
               </span>
@@ -610,126 +598,9 @@ function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
               </div>
             ))}
           </div>
-
-          {/* Capabilities */}
-          <div className="panel">
-            <div className="panel__title">
-              <div className="panel__title-indicator" />
-              <span className="panel__title-text">Capabilities</span>
-              <div className="panel__title-line" />
-            </div>
-            <div className="bar-indicator">
-              <span className="bar-indicator__label">System</span>
-              <div className="bar-indicator__track">
-                <div className="bar-indicator__fill" style={{ inlineSize: "85%" }} />
-              </div>
-              <span className="bar-indicator__value">8</span>
-            </div>
-            <div className="bar-indicator">
-              <span className="bar-indicator__label">Utility</span>
-              <div className="bar-indicator__track">
-                <div className="bar-indicator__fill" style={{ inlineSize: "60%" }} />
-              </div>
-              <span className="bar-indicator__value">5</span>
-            </div>
-            <div className="bar-indicator">
-              <span className="bar-indicator__label">Memory</span>
-              <div className="bar-indicator__track">
-                <div className="bar-indicator__fill" style={{ inlineSize: "45%" }} />
-              </div>
-              <span className="bar-indicator__value">4</span>
-            </div>
-            <div className="bar-indicator">
-              <span className="bar-indicator__label">Comms</span>
-              <div className="bar-indicator__track">
-                <div className="bar-indicator__fill" style={{ inlineSize: "35%" }} />
-              </div>
-              <span className="bar-indicator__value">3</span>
-            </div>
-            <div className="bar-indicator">
-              <span className="bar-indicator__label">UI Auto</span>
-              <div className="bar-indicator__track">
-                <div className="bar-indicator__fill" style={{ inlineSize: "30%" }} />
-              </div>
-              <span className="bar-indicator__value">3</span>
-            </div>
-          </div>
-
-          {/* Activity sparkline */}
-          <div className="panel">
-            <div className="panel__title">
-              <div className="panel__title-indicator" />
-              <span className="panel__title-text">Activity</span>
-              <div className="panel__title-line" />
-            </div>
-            <div className="sparkline">
-              {sparkData.current.map((v, i) => (
-                <div
-                  key={i}
-                  className="sparkline__bar"
-                  style={{ blockSize: `${v * 100}%` }}
-                />
-              ))}
-            </div>
-          </div>
-
-          {/* Tool distribution donut */}
-          <div className="panel">
-            <div className="panel__title">
-              <div className="panel__title-indicator" />
-              <span className="panel__title-text">Tool Distribution</span>
-              <div className="panel__title-line" />
-            </div>
-            <div className="donut-row">
-              <div
-                className="donut-chart"
-                style={{
-                  background: `conic-gradient(
-                    #006fff 0deg 126deg,
-                    #00d4ff 126deg 216deg,
-                    #7c3aed 216deg 270deg,
-                    #00e676 270deg 324deg,
-                    #ffb300 324deg 360deg
-                  )`,
-                }}
-              >
-                <div className="donut-chart__center">
-                  <span className="donut-chart__number">18</span>
-                  <span className="donut-chart__label">Tools</span>
-                </div>
-              </div>
-              <div className="donut-legend">
-                <div className="donut-legend__item">
-                  <div className="donut-legend__dot" style={{ background: "#006fff" }} />
-                  <span>System</span>
-                  <span className="donut-legend__value">35%</span>
-                </div>
-                <div className="donut-legend__item">
-                  <div className="donut-legend__dot" style={{ background: "#00d4ff" }} />
-                  <span>Utility</span>
-                  <span className="donut-legend__value">25%</span>
-                </div>
-                <div className="donut-legend__item">
-                  <div className="donut-legend__dot" style={{ background: "#7c3aed" }} />
-                  <span>Memory</span>
-                  <span className="donut-legend__value">15%</span>
-                </div>
-                <div className="donut-legend__item">
-                  <div className="donut-legend__dot" style={{ background: "#00e676" }} />
-                  <span>Comms</span>
-                  <span className="donut-legend__value">15%</span>
-                </div>
-                <div className="donut-legend__item">
-                  <div className="donut-legend__dot" style={{ background: "#ffb300" }} />
-                  <span>UI</span>
-                  <span className="donut-legend__value">10%</span>
-                </div>
-              </div>
-            </div>
-          </div>
         </div>
 
-        {/* ───── CENTER — Globe + Chat + Input ───── */}
+        {/* Center: globe, chat, input */}
         <div className="center-area">
           <div className="globe-zone">
             <GlobeOrb state={agentState} />
@@ -784,7 +655,7 @@ function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
           </div>
         </div>
 
-        {/* ───── RIGHT SIDEBAR ───── */}
+        {/* Right sidebar */}
         <div className="sidebar-right">
           {/* User */}
           <div className="panel">
@@ -984,9 +855,7 @@ function Dashboard({ onDisconnect }: { onDisconnect: () => void }) {
   );
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   SCREEN SHARE PREVIEW
-   ═══════════════════════════════════════════════════════════════ */
+/* Screen share preview */
 
 function ScreenSharePreview() {
   const tracks = useTracks([Track.Source.ScreenShare], { onlySubscribed: false });
@@ -1004,9 +873,7 @@ function ScreenSharePreview() {
   return <video ref={videoRef} autoPlay muted style={{ inlineSize: "100%", blockSize: "100%", objectFit: "contain" }} />;
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   CAMERA PREVIEW
-   ═══════════════════════════════════════════════════════════════ */
+/* Camera preview */
 
 function CameraPreview() {
   const tracks = useTracks([Track.Source.Camera], { onlySubscribed: false });

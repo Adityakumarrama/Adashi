@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import type { NextRequest } from "next/server";
 
 const OPS_SESSION_COOKIE = "adashi_ops_session";
@@ -10,103 +10,87 @@ interface OpsSessionPayload {
   nonce: string;
 }
 
-function getSecuritySecret(): string | null {
-  const secret = process.env.ADASHI_OPS_SESSION_SECRET || process.env.LIVEKIT_API_SECRET;
-  return secret && secret.length >= 16 ? secret : null;
+// A dedicated secret is preferred. Without one, a key is derived from the
+// LiveKit secret so a cookie signature can never double as a LiveKit token
+// signature. A dedicated secret that is set but too short fails closed.
+function getSigningKey(): Buffer | null {
+  const dedicated = process.env.ADASHI_OPS_SESSION_SECRET;
+  if (dedicated) {
+    return dedicated.length >= 32 ? Buffer.from(dedicated, "utf8") : null;
+  }
+  const livekitSecret = process.env.LIVEKIT_API_SECRET;
+  if (livekitSecret && livekitSecret.length >= 16) {
+    return createHmac("sha256", livekitSecret).update("adashi-ops-session-v1").digest();
+  }
+  return null;
 }
 
-function toBase64Url(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64url");
-}
-
-function fromBase64Url(value: string): string {
-  return Buffer.from(value, "base64url").toString("utf8");
-}
-
-function signTokenPayload(encodedPayload: string, secret: string): string {
-  return createHmac("sha256", secret).update(encodedPayload).digest("base64url");
+function sign(encodedPayload: string, key: Buffer): string {
+  return createHmac("sha256", key).update(encodedPayload).digest("base64url");
 }
 
 export function createOpsSessionToken(nowSeconds = Math.floor(Date.now() / 1000)): string | null {
-  const secret = getSecuritySecret();
-  if (!secret) return null;
+  const key = getSigningKey();
+  if (!key) return null;
 
   const payload: OpsSessionPayload = {
     iat: nowSeconds,
     exp: nowSeconds + OPS_SESSION_TTL_SECONDS,
-    nonce: Math.random().toString(36).slice(2, 14),
+    nonce: randomBytes(12).toString("base64url"),
   };
-
-  const encodedPayload = toBase64Url(JSON.stringify(payload));
-  const signature = signTokenPayload(encodedPayload, secret);
-  return `${encodedPayload}.${signature}`;
+  const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  return `${encodedPayload}.${sign(encodedPayload, key)}`;
 }
 
 export function verifyOpsSessionToken(token: string | undefined): boolean {
-  const secret = getSecuritySecret();
-  if (!secret || !token) return false;
+  const key = getSigningKey();
+  if (!key || !token) return false;
 
-  const parts = token.split(".");
-  if (parts.length !== 2) return false;
+  const [encodedPayload, providedSig, ...rest] = token.split(".");
+  if (!encodedPayload || !providedSig || rest.length) return false;
 
-  const [encodedPayload, providedSig] = parts;
-  if (!encodedPayload || !providedSig) return false;
-
-  const expectedSig = signTokenPayload(encodedPayload, secret);
-  const expectedBuf = Buffer.from(expectedSig, "utf8");
-  const providedBuf = Buffer.from(providedSig, "utf8");
-  if (expectedBuf.length !== providedBuf.length) return false;
-  if (!timingSafeEqual(expectedBuf, providedBuf)) return false;
+  const expected = Buffer.from(sign(encodedPayload, key), "utf8");
+  const provided = Buffer.from(providedSig, "utf8");
+  if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) return false;
 
   try {
-    const parsed = JSON.parse(fromBase64Url(encodedPayload)) as OpsSessionPayload;
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    return Number.isFinite(parsed.exp) && parsed.exp > nowSeconds;
+    const parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as OpsSessionPayload;
+    return Number.isFinite(parsed.exp) && parsed.exp > Math.floor(Date.now() / 1000);
   } catch {
     return false;
   }
 }
 
 export function attachOpsSessionCookie(headers: Headers, token: string): void {
-  const secure = process.env.NODE_ENV === "production";
   const cookie = [
     `${OPS_SESSION_COOKIE}=${token}`,
     `Max-Age=${OPS_SESSION_TTL_SECONDS}`,
     "Path=/api/ops",
     "HttpOnly",
     "SameSite=Strict",
-    secure ? "Secure" : "",
+    process.env.NODE_ENV === "production" ? "Secure" : "",
   ]
     .filter(Boolean)
     .join("; ");
-
   headers.append("Set-Cookie", cookie);
 }
 
 export function hasValidOpsSession(request: NextRequest): boolean {
-  const token = request.cookies.get(OPS_SESSION_COOKIE)?.value;
-  return verifyOpsSessionToken(token);
+  return verifyOpsSessionToken(request.cookies.get(OPS_SESSION_COOKIE)?.value);
 }
 
+/** Rejects requests a browser marks as coming from another site. */
 export function isSameOriginRequest(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
   const host = request.headers.get("host");
-
   if (origin && host) {
     try {
-      const originHost = new URL(origin).host;
-      if (originHost !== host) {
-        return false;
-      }
+      if (new URL(origin).host !== host) return false;
     } catch {
       return false;
     }
   }
 
   const fetchSite = request.headers.get("sec-fetch-site");
-  if (fetchSite && !["same-origin", "same-site", "none"].includes(fetchSite)) {
-    return false;
-  }
-
-  return true;
+  return !fetchSite || ["same-origin", "same-site", "none"].includes(fetchSite);
 }

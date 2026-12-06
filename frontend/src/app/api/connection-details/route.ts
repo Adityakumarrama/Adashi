@@ -1,142 +1,101 @@
-import {
-  AccessToken,
-  AccessTokenOptions,
-  VideoGrant,
-} from "livekit-server-sdk";
+import { randomUUID } from "crypto";
+import { AccessToken, type VideoGrant } from "livekit-server-sdk";
 import { NextRequest, NextResponse } from "next/server";
-import { attachOpsSessionCookie, createOpsSessionToken } from "@/lib/apiSecurity";
+import { attachOpsSessionCookie, createOpsSessionToken, isSameOriginRequest } from "@/lib/apiSecurity";
 
-// This endpoint generates a LiveKit access token for the frontend to connect
-// to our Adashi agent's room.
+// Issues a short-lived LiveKit token for a fresh room the agent will join.
+// Whoever holds this token can talk to an agent that controls the desktop,
+// so the UI is bound to 127.0.0.1 and this route refuses cross-site callers.
 
 const API_KEY = process.env.LIVEKIT_API_KEY;
 const API_SECRET = process.env.LIVEKIT_API_SECRET;
-const LIVEKIT_URL = process.env.NEXT_PUBLIC_LIVEKIT_URL;
+// NEXT_PUBLIC_* is inlined at build time; LIVEKIT_URL is read at runtime.
+const LIVEKIT_URL = process.env.LIVEKIT_URL || process.env.NEXT_PUBLIC_LIVEKIT_URL;
+const PARTICIPANT_NAME = "Boss";
 
 const RATE_WINDOW_MS = 60_000;
 const MAX_REQUESTS_PER_WINDOW = 20;
+const MAX_TRACKED_CLIENTS = 1_000;
 const requestTracker = new Map<string, { count: number; windowStart: number }>();
 
+// NOTE: in-process limiter keyed on X-Forwarded-For, which a client can
+// set itself when no proxy overwrites it. Enough for a loopback-bound UI;
+// put a real proxy or platform rate limit in front before exposing it.
 function getClientKey(request: NextRequest): string {
   const xff = request.headers.get("x-forwarded-for");
-  if (xff) {
-    return xff.split(",")[0]?.trim() || "unknown";
-  }
-  return request.headers.get("x-real-ip") || "unknown";
+  return xff?.split(",")[0]?.trim() || request.headers.get("x-real-ip") || "unknown";
 }
 
-function isRateLimited(clientKey: string): boolean {
-  const now = Date.now();
-  const existing = requestTracker.get(clientKey);
+function isRateLimited(clientKey: string, now = Date.now()): boolean {
+  if (requestTracker.size > MAX_TRACKED_CLIENTS) {
+    // Stops a stream of made-up keys from growing the map without bound.
+    for (const [key, entry] of requestTracker) {
+      if (now - entry.windowStart > RATE_WINDOW_MS) requestTracker.delete(key);
+    }
+  }
 
-  if (!existing || now - existing.windowStart > RATE_WINDOW_MS) {
+  const entry = requestTracker.get(clientKey);
+  if (!entry || now - entry.windowStart > RATE_WINDOW_MS) {
     requestTracker.set(clientKey, { count: 1, windowStart: now });
     return false;
   }
-
-  existing.count += 1;
-  requestTracker.set(clientKey, existing);
-  return existing.count > MAX_REQUESTS_PER_WINDOW;
-}
-
-function buildRoomName(): string {
-  const ts = Date.now().toString(36);
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `adashi-${ts}-${rand}`;
+  entry.count += 1;
+  return entry.count > MAX_REQUESTS_PER_WINDOW;
 }
 
 export async function GET(request: NextRequest) {
+  if (!API_KEY || !API_SECRET || !LIVEKIT_URL) {
+    return NextResponse.json({ error: "LiveKit is not configured on the server." }, { status: 500 });
+  }
+
+  if (isRateLimited(getClientKey(request))) {
+    return NextResponse.json({ error: "Too many token requests. Please retry shortly." }, { status: 429 });
+  }
+
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Cross-origin token request rejected." }, { status: 403 });
+  }
+
+  // fetch() sends "cors" or "same-origin"; a top-level navigation or <img>
+  // pointed at this URL sends something else.
+  const fetchMode = request.headers.get("sec-fetch-mode");
+  if (fetchMode && !["cors", "same-origin"].includes(fetchMode)) {
+    return NextResponse.json({ error: "Invalid token request mode." }, { status: 403 });
+  }
+
   try {
-    // Validate server-side environment variables
-    if (!API_KEY || !API_SECRET || !LIVEKIT_URL) {
-      return NextResponse.json(
-        { error: "LiveKit credentials not configured. Check .env.local" },
-        { status: 500 }
-      );
-    }
-
-    const clientKey = getClientKey(request);
-    if (isRateLimited(clientKey)) {
-      return NextResponse.json(
-        { error: "Too many token requests. Please retry shortly." },
-        { status: 429 }
-      );
-    }
-
-    const origin = request.headers.get("origin");
-    const host = request.headers.get("host");
-    if (origin && host) {
-      const originHost = new URL(origin).host;
-      if (originHost !== host) {
-        return NextResponse.json(
-          { error: "Cross-origin token request rejected." },
-          { status: 403 }
-        );
-      }
-    }
-
-    const fetchSite = request.headers.get("sec-fetch-site");
-    if (fetchSite && !["same-origin", "same-site", "none"].includes(fetchSite)) {
-      return NextResponse.json(
-        { error: "Cross-site token request rejected." },
-        { status: 403 }
-      );
-    }
-
-    const fetchMode = request.headers.get("sec-fetch-mode");
-    if (fetchMode && !["cors", "same-origin"].includes(fetchMode)) {
-      return NextResponse.json(
-        { error: "Invalid token request mode." },
-        { status: 403 }
-      );
-    }
-
-    // Create a unique identity for this user session
-    const participantIdentity = `adashi-user-${Date.now()}`;
-    const participantName = "Boss"; // Adashi calls the user "Boss" 🔱
-    const roomName = buildRoomName();
-
-    // Create an access token
-    const tokenOptions: AccessTokenOptions = {
-      identity: participantIdentity,
-      name: participantName,
+    const roomName = `adashi-${randomUUID()}`;
+    const at = new AccessToken(API_KEY, API_SECRET, {
+      identity: `user-${randomUUID()}`,
+      name: PARTICIPANT_NAME,
       ttl: "5m",
-    };
+    });
 
-    const at = new AccessToken(API_KEY, API_SECRET, tokenOptions);
-
-    // Grant permissions for audio, video, screen share
+    // One room only, and nothing beyond talking, sharing and typed messages.
     const grant: VideoGrant = {
       room: roomName,
       roomJoin: true,
       canPublish: true,
       canPublishData: true,
       canSubscribe: true,
-      canUpdateOwnMetadata: true,
     };
-
     at.addGrant(grant);
-
-    const token = await at.toJwt();
 
     const response = NextResponse.json({
       serverUrl: LIVEKIT_URL,
-      participantToken: token,
-      participantName,
+      participantToken: await at.toJwt(),
+      participantName: PARTICIPANT_NAME,
       roomName,
     });
+    response.headers.set("Cache-Control", "no-store");
 
     const opsSessionToken = createOpsSessionToken();
     if (opsSessionToken) {
       attachOpsSessionCookie(response.headers, opsSessionToken);
     }
-
     return response;
   } catch (error) {
-    console.error("Error generating token:", error);
-    return NextResponse.json(
-      { error: "Failed to generate connection token" },
-      { status: 500 }
-    );
+    console.error("Token generation failed:", error instanceof Error ? error.message : error);
+    return NextResponse.json({ error: "Failed to generate connection token" }, { status: 500 });
   }
 }

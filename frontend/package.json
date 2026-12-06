@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -H 127.0.0.1",
     "build": "next build",
     "start": "next start",
     "lint": "next lint"
@@ -13,7 +13,7 @@
     "@livekit/components-styles": "^1.1.5",
     "livekit-client": "^2.9.5",
     "livekit-server-sdk": "^2.14.1",
-    "next": "^15.3.1",
+    "next": "^15.5.29",
     "pg": "^8.16.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
