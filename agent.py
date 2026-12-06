@@ -48,8 +48,8 @@ _log_python_environment()
 from livekit import agents
 from livekit.agents import AgentSession, Agent, ConversationItemAddedEvent
 from livekit.plugins import google
-from google import genai
 from prompts import AGENT_INSTRUCTION, SESSION_INSTRUCTION
+from security import env_flag
 from tools import get_weather, search_web, send_email, read_unread_emails, read_website_content
 from memory import (
     memory_store,
@@ -89,22 +89,17 @@ from ui_automation_tools import (
 )
 from whatsapp_tools import (
     send_whatsapp_message,
-    check_new_messages,
     read_whatsapp_messages,
     get_chat_history,
-    init_whatsapp,
 )
-
-# Wake Word capability removed per user request
-WAKEWORD_AVAILABLE = False
 
 MAX_TYPED_MESSAGE_LENGTH = int(os.getenv("ADASHI_MAX_TYPED_MESSAGE_LENGTH", "2000"))
 MAX_TYPED_MESSAGES_PER_WINDOW = int(os.getenv("ADASHI_MAX_TYPED_MESSAGES_PER_WINDOW", "12"))
 TYPED_MESSAGE_WINDOW_SECONDS = int(os.getenv("ADASHI_TYPED_MESSAGE_WINDOW_SECONDS", "30"))
 CHAT_PERSIST_QUEUE_SIZE = int(os.getenv("ADASHI_CHAT_PERSIST_QUEUE_SIZE", "200"))
-PERSIST_ASSISTANT_MESSAGES = os.getenv("ADASHI_PERSIST_ASSISTANT_MESSAGES", "0").lower() in {"1", "true", "yes", "on"}
+PERSIST_ASSISTANT_MESSAGES = env_flag("ADASHI_PERSIST_ASSISTANT_MESSAGES")
 VOICE_STYLE_PROFILE = os.getenv("ADASHI_VOICE_STYLE", "executive").strip().lower()
-ENABLE_STARTUP_REPLY = os.getenv("ADASHI_ENABLE_STARTUP_REPLY", "0").lower() in {"1", "true", "yes", "on"}
+ENABLE_STARTUP_REPLY = env_flag("ADASHI_ENABLE_STARTUP_REPLY")
 
 REALTIME_CONNECT_TIMEOUT = float(os.getenv("ADASHI_REALTIME_CONNECT_TIMEOUT", "20"))
 REALTIME_CONNECT_MAX_RETRY = int(os.getenv("ADASHI_REALTIME_CONNECT_MAX_RETRY", "8"))
@@ -112,6 +107,7 @@ REALTIME_CONNECT_RETRY_INTERVAL = float(os.getenv("ADASHI_REALTIME_CONNECT_RETRY
 
 
 def _classify_specialist(text: str) -> str:
+    """Coarse request category, recorded for the ops dashboard."""
     lowered = text.lower()
     if any(k in lowered for k in ["email", "whatsapp", "message", "follow up", "reply"]):
         return "comms-agent"
@@ -154,11 +150,10 @@ def _build_realtime_model():
 
     livekit_version = str(getattr(agents, "__version__", "0.0.0"))
 
-    # Some model names are valid only for Vertex Live API, not Gemini API v1beta.
-    # Guard them proactively to avoid session-fatal 1008 policy violations.
+    # These names only work on the Vertex Live API; on the Gemini API they
+    # kill the session with a 1008 policy violation.
     blocked_for_gemini_api = {
         "gemini-2.0-flash-live-001",
-        # Not valid for Gemini Live bidiGenerateContent on current API version.
         "gemini-2.0-flash-exp",
     }
 
@@ -215,18 +210,15 @@ class Assistant(Agent):
             instructions=AGENT_INSTRUCTION,
             llm=_build_realtime_model(),
             tools=[
-                # Utility tools
                 get_weather,
                 search_web,
                 send_email,
                 read_unread_emails,
                 read_website_content,
-                # Memory tools
                 save_memory,
                 recall_memory,
                 search_chat_history,
                 optimize_memories,
-                # System control tools
                 open_application,
                 close_application,
                 take_screenshot,
@@ -235,7 +227,6 @@ class Assistant(Agent):
                 lock_screen,
                 control_brightness,
                 get_focused_window_screenshot,
-                # UI Automation Tools
                 list_active_windows,
                 inspect_active_window,
                 inspect_window_ui,
@@ -244,11 +235,9 @@ class Assistant(Agent):
                 browse_snapshot,
                 browse_click,
                 browse_type,
-                # Communication 
                 send_whatsapp_message,
                 read_whatsapp_messages,
                 get_chat_history,
-                # Advanced features tools
                 get_reliability_summary,
                 list_predicted_actions,
                 respond_to_predicted_action,
@@ -264,8 +253,7 @@ class Assistant(Agent):
 async def entrypoint(ctx: agents.JobContext):
     await ctx.connect()
     startup_ts = time.time()
-    
-    # Initialize the PostgreSQL memory store and run self-maintenance
+
     await memory_store.init()
     await memory_store.record_runtime_event(
         session_id=ctx.room.name,
@@ -275,9 +263,6 @@ async def entrypoint(ctx: agents.JobContext):
         latency_ms=int((time.time() - startup_ts) * 1000),
         payload={"phase": "startup"},
     )
-    # Optimization deferred — will run after participant joins with correct user_id
-
-    # Context recovery, Interaction tracking & Emotional Intelligence
     session_id = ctx.room.name
     last_interaction_time = time.time()
     detected_mood = "neutral"
@@ -308,7 +293,7 @@ async def entrypoint(ctx: agents.JobContext):
                     payload={"role": role},
                 )
             except Exception as e:
-                logging.error(f"Background persistence failed: {e}")
+                logger.error(f"Background persistence failed: {e}")
                 await memory_store.record_runtime_event(
                     session_id=session_id,
                     event_type="chat_persist",
@@ -320,7 +305,7 @@ async def entrypoint(ctx: agents.JobContext):
                 persist_queue.task_done()
 
     recent_history = await memory_store.get_recent_history(session_id, limit=10)
-    
+
     history_prompt = ""
     if recent_history:
         history_prompt = "\n\n# Previous Conversation Transcript:\n"
@@ -331,7 +316,7 @@ async def entrypoint(ctx: agents.JobContext):
     agent = Assistant()
     session_init_params = inspect.signature(AgentSession.__init__).parameters
     if "turn_handling" in session_init_params:
-        # Newer LiveKit API
+        # LiveKit >= 1.3
         session = AgentSession(
             turn_handling={
                 "turn_detection": "stt",
@@ -345,7 +330,7 @@ async def entrypoint(ctx: agents.JobContext):
             aec_warmup_duration=1.0,
         )
     else:
-        # Older LiveKit API (e.g., 1.2.x) - use equivalent low-latency settings.
+        # LiveKit 1.2.x: same low-latency behaviour, older keyword names.
         session = AgentSession(
             min_endpointing_delay=0.2,
             max_endpointing_delay=1.0,
@@ -363,7 +348,6 @@ async def entrypoint(ctx: agents.JobContext):
         agent=agent,
     )
 
-    # Start persistence worker only after session is fully initialized.
     asyncio.create_task(_persist_worker())
 
     try:
@@ -479,7 +463,7 @@ async def entrypoint(ctx: agents.JobContext):
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logging.warning(f"Prediction worker failed: {e}")
+                logger.warning(f"Prediction worker failed: {e}")
                 await memory_store.record_runtime_event(
                     session_id=session_id,
                     event_type="prediction_cycle",
@@ -490,18 +474,7 @@ async def entrypoint(ctx: agents.JobContext):
 
     asyncio.create_task(_prediction_worker())
 
-
-    # Vision is now handled externally via Adashi Lens (WebRTC Client)
-    logging.info("Awaiting Adashi Lens vision uplink...")
-
-    # Wake Word gating logic removed
-
-    # Middleware to filter/gate audio based on wake word
-    # For now, we use a simpler integration: instruct Gemini to only reply if spoken to
-    # but also add a "software gate" that suppresses replies unless triggered.
-    
     def _build_mood_instruction() -> str:
-        """Build the emotional adaptation instruction based on current mood."""
         return (
             "\n# EMOTIONAL ADAPTATION:\n"
             f"- CURRENT USER MOOD: {detected_mood}\n"
@@ -513,14 +486,13 @@ async def entrypoint(ctx: agents.JobContext):
     def on_speech(msg):
         nonlocal detected_mood, last_interaction_time
         text = msg.text.lower() if msg.text else ""
-        
-        # Interaction tracking
+
         last_interaction_time = time.time()
-        
-        # Emotional Intelligence: Simple Sentiment Analysis
+
+        # Keyword mood guess; good enough to switch tone, not real sentiment analysis.
         stress_markers = ["deadline", "urgent", "quick", "fast", "shut up", "no time", "immediately", "hurry"]
         positive_markers = ["great", "awesome", "good", "haha", "lol", "nice", "love", "smart"]
-        
+
         old_mood = detected_mood
         if any(marker in text for marker in stress_markers):
             detected_mood = "stressed"
@@ -528,16 +500,14 @@ async def entrypoint(ctx: agents.JobContext):
             detected_mood = "happy"
         else:
             detected_mood = "neutral"
-        
-        # Dynamically update instructions when mood changes
+
         if detected_mood != old_mood:
-            logging.info(f"Mood changed: {old_mood} -> {detected_mood}")
+            logger.info(f"Mood changed: {old_mood} -> {detected_mood}")
             _audit_event("mood_changed", old=old_mood, new=detected_mood, session_id=session_id)
             asyncio.create_task(session.update_instructions(
                 instructions=SESSION_INSTRUCTION + history_prompt + _build_mood_instruction() + _build_voice_profile_instruction()
             ))
 
-        # Multi-agent routing and predictive signals
         specialist = _classify_specialist(text)
         _audit_event("specialist_routed", specialist=specialist, session_id=session_id)
         asyncio.create_task(memory_store.record_runtime_event(
@@ -548,11 +518,9 @@ async def entrypoint(ctx: agents.JobContext):
             payload={"specialist": specialist},
         ))
 
-    # --- Conversation Persistence ---
     @session.on("conversation_item_added")
     def on_item_added(event: ConversationItemAddedEvent):
         nonlocal last_interaction_time
-        # Save both user and assistant messages to chat history
         if event.item.role in ["user", "assistant"]:
             if event.item.role == "assistant" and not PERSIST_ASSISTANT_MESSAGES:
                 return
@@ -568,7 +536,7 @@ async def entrypoint(ctx: agents.JobContext):
                     payload={"role": event.item.role},
                 ))
             except asyncio.QueueFull:
-                logging.warning("Chat persistence queue is full; dropping current persistence event.")
+                logger.warning("Chat persistence queue is full; dropping current persistence event.")
                 _audit_event("conversation_item_dropped", role=event.item.role, session_id=session_id)
                 asyncio.create_task(memory_store.record_runtime_event(
                     session_id=session_id,
@@ -584,7 +552,7 @@ async def entrypoint(ctx: agents.JobContext):
                 instructions=SESSION_INSTRUCTION + history_prompt + _build_mood_instruction() + _build_voice_profile_instruction(),
             )
         except Exception as e:
-            logging.warning(f"Initial generate_reply skipped due to startup timeout/error: {e}")
+            logger.warning(f"Initial generate_reply skipped due to startup timeout/error: {e}")
             asyncio.create_task(memory_store.record_runtime_event(
                 session_id=session_id,
                 event_type="startup_generate_reply",
@@ -593,7 +561,7 @@ async def entrypoint(ctx: agents.JobContext):
                 payload={"error": str(e)},
             ))
 
-    # --- Listen for typed text messages from the web UI ---
+    # Typed messages and screen-share context arrive over the data channel.
     @ctx.room.on("data_received")
     def on_data_received(data, *args, **kwargs):
         nonlocal typed_message_timestamps
@@ -617,7 +585,6 @@ async def entrypoint(ctx: agents.JobContext):
                     return
                 typed_message_timestamps.append(now)
 
-                logging.info(f"Received typed message from UI: {user_text}")
                 _audit_event("typed_message_received", session_id=session_id, char_count=len(user_text))
                 asyncio.create_task(memory_store.record_runtime_event(
                     session_id=session_id,
@@ -667,17 +634,14 @@ async def entrypoint(ctx: agents.JobContext):
 
                 asyncio.create_task(_persist_screen_context())
         except Exception as e:
-            logging.warning(f"Failed to parse data message: {e}")
+            logger.warning(f"Failed to parse data message: {type(e).__name__}")
             asyncio.create_task(memory_store.record_runtime_event(
                 session_id=session_id,
                 event_type="typed_message_parse",
                 component="ui",
                 status="error",
-                payload={"error": str(e)},
+                payload={"error": type(e).__name__},
             ))
-
-    # --- Background monitoring removed ---
-    # WhatsApp is initialized lazily inside tool calls to avoid cross-job startup races.
 
 
 if __name__ == "__main__":

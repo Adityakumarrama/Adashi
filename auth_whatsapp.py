@@ -1,48 +1,41 @@
 import asyncio
 import os
-import logging
+
 from playwright.async_api import async_playwright
 
+
 async def auth_whatsapp():
+    """Open WhatsApp Web once so the QR code can be scanned.
+
+    The session is stored in ./whatsapp_data. Treat that folder like a
+    password: anyone with a copy of it is logged in as you.
     """
-    Utility script to authenticate WhatsApp Web manually.
-    Run this script once to scan the QR code and save the session.
-    """
-    logging.basicConfig(level=logging.INFO)
-    print("\n--- Adashi WhatsApp Authenticator ---")
-    print("Launching Chromium in visible mode. Please scan the QR code to log in.")
-    
+    print("WhatsApp Web login: scan the QR code in the browser window.")
     try:
         async with async_playwright() as p:
             user_data_dir = os.path.join(os.getcwd(), "whatsapp_data")
-            if not os.path.exists(user_data_dir):
-                os.makedirs(user_data_dir)
-                
-            # Launch in non-headless mode for QR scan
+            os.makedirs(user_data_dir, exist_ok=True)
+
             context = await p.chromium.launch_persistent_context(
                 user_data_dir=user_data_dir,
                 headless=False,
-                channel="chrome" # Ensure media support by using local Chrome
+                channel="chrome",  # bundled Chromium lacks the codecs WhatsApp needs
             )
-            
             page = await context.new_page()
             await page.goto("https://web.whatsapp.com/")
-            
-            print("Waiting for you to scan the QR code...")
-            
-            # Wait for the chat list side panel (indicates login success)
+
+            # The chat list only renders once login succeeds.
             try:
-                await page.wait_for_selector('div[id="pane-side"]', timeout=300000) # 5 min timeout
-                print("\nSUCCESS: WhatsApp authenticated successfully!")
-                print("Session saved to 'whatsapp_data' folder.")
-            except Exception as timeout_e:
-                print("\nTIMEOUT: Interactive login took too long or failed.")
-            
-            await asyncio.sleep(2) # Brief pause
+                await page.wait_for_selector('div[id="pane-side"]', timeout=300_000)
+                print("Logged in. Session saved to ./whatsapp_data.")
+            except Exception:
+                print("Login timed out after 5 minutes.")
+
+            await asyncio.sleep(2)
             await context.close()
-            
     except Exception as e:
-        print(f"\nERROR: Could not initialize browser automation: {e}")
+        print(f"Could not start the browser: {e}")
+
 
 if __name__ == "__main__":
     asyncio.run(auth_whatsapp())

@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Awaitable, Callable
-
 
 FOLLOW_UP_KEYWORDS = ("remind", "follow up", "follow-up", "tomorrow", "later", "don't forget")
 CALENDAR_KEYWORDS = ("open calendar", "schedule a meeting", "create event", "book a meeting")
@@ -19,7 +18,20 @@ APP_TARGETS: dict[str, tuple[str, ...]] = {
     "notepad": ("notepad", "notes"),
 }
 
+# Only these may run without the user clicking "accept". None of them sends
+# anything or deletes anything.
 LOW_RISK_AUTOMATIONS = {"open_calendar", "draft_reply", "open_application", "summarize_context"}
+
+# First match wins, so order matters: specific intents before broad ones.
+# (keywords, action_type, reason, confidence, risk_level, target_app)
+RULES: tuple[tuple[tuple[str, ...], str, str, float, str, str | None], ...] = (
+    (CALENDAR_KEYWORDS, "open_calendar", "User appears to want calendar access or scheduling help.", 0.93, "low", "outlook"),
+    (REPLY_KEYWORDS, "draft_reply", "User appears to want a reply drafted.", 0.9, "low", "outlook"),
+    (APP_KEYWORDS, "open_application", "User appears to want an application opened.", 0.91, "low", None),
+    (SUMMARY_KEYWORDS, "summarize_context", "User appears to want a recap or summary.", 0.88, "low", None),
+    (SEARCH_KEYWORDS, "research_scout", "User appears to want research or search assistance.", 0.8, "medium", None),
+    (FOLLOW_UP_KEYWORDS, "follow_up_nudge", "User referenced a delayed commitment or reminder pattern.", 0.74, "medium", None),
+)
 
 
 @dataclass(frozen=True)
@@ -30,16 +42,6 @@ class PredictionResult:
     risk_level: str
     auto_execute: bool
     target_app: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "action_type": self.action_type,
-            "reason": self.reason,
-            "confidence": self.confidence,
-            "risk_level": self.risk_level,
-            "auto_execute": self.auto_execute,
-            "target_app": self.target_app,
-        }
 
 
 def should_auto_execute(action_type: str, confidence: float, risk_level: str) -> bool:
@@ -58,88 +60,18 @@ def build_prediction_from_text(text: str) -> dict[str, Any] | None:
     if not normalized:
         return None
 
-    if any(keyword in normalized for keyword in CALENDAR_KEYWORDS):
-        confidence = 0.93
-        risk_level = "low"
-        action_type = "open_calendar"
-        auto_execute = should_auto_execute(action_type, confidence, risk_level)
-        return PredictionResult(
-            action_type=action_type,
-            reason="User appears to want calendar access or scheduling help.",
-            confidence=confidence,
-            risk_level=risk_level,
-            auto_execute=auto_execute,
-            target_app="outlook",
-        ).to_dict()
-
-    if any(keyword in normalized for keyword in REPLY_KEYWORDS):
-        confidence = 0.9
-        risk_level = "low"
-        action_type = "draft_reply"
-        auto_execute = should_auto_execute(action_type, confidence, risk_level)
-        return PredictionResult(
-            action_type=action_type,
-            reason="User appears to want a reply drafted.",
-            confidence=confidence,
-            risk_level=risk_level,
-            auto_execute=auto_execute,
-            target_app="outlook",
-        ).to_dict()
-
-    if any(keyword in normalized for keyword in APP_KEYWORDS):
-        confidence = 0.91
-        risk_level = "low"
-        action_type = "open_application"
-        auto_execute = should_auto_execute(action_type, confidence, risk_level)
-        target_app = _infer_target_app(normalized)
-        return PredictionResult(
-            action_type=action_type,
-            reason="User appears to want an application opened.",
-            confidence=confidence,
-            risk_level=risk_level,
-            auto_execute=auto_execute,
-            target_app=target_app,
-        ).to_dict()
-
-    if any(keyword in normalized for keyword in SUMMARY_KEYWORDS):
-        confidence = 0.88
-        risk_level = "low"
-        action_type = "summarize_context"
-        auto_execute = should_auto_execute(action_type, confidence, risk_level)
-        return PredictionResult(
-            action_type=action_type,
-            reason="User appears to want a recap or summary.",
-            confidence=confidence,
-            risk_level=risk_level,
-            auto_execute=auto_execute,
-        ).to_dict()
-
-    if any(keyword in normalized for keyword in SEARCH_KEYWORDS):
-        confidence = 0.8
-        risk_level = "medium"
-        action_type = "research_scout"
-        auto_execute = should_auto_execute(action_type, confidence, risk_level)
-        return PredictionResult(
-            action_type=action_type,
-            reason="User appears to want research or search assistance.",
-            confidence=confidence,
-            risk_level=risk_level,
-            auto_execute=auto_execute,
-        ).to_dict()
-
-    if any(keyword in normalized for keyword in FOLLOW_UP_KEYWORDS):
-        confidence = 0.74
-        risk_level = "medium"
-        action_type = "follow_up_nudge"
-        auto_execute = should_auto_execute(action_type, confidence, risk_level)
-        return PredictionResult(
-            action_type=action_type,
-            reason="User referenced a delayed commitment or reminder pattern.",
-            confidence=confidence,
-            risk_level=risk_level,
-            auto_execute=auto_execute,
-        ).to_dict()
-
+    for keywords, action_type, reason, confidence, risk_level, target_app in RULES:
+        if any(keyword in normalized for keyword in keywords):
+            if action_type == "open_application":
+                target_app = _infer_target_app(normalized)
+            return asdict(PredictionResult(
+                action_type=action_type,
+                reason=reason,
+                confidence=confidence,
+                risk_level=risk_level,
+                auto_execute=should_auto_execute(action_type, confidence, risk_level),
+                target_app=target_app,
+            ))
     return None
 
 
@@ -176,24 +108,18 @@ async def run_prediction_cycle(
                 "auto_execute": prediction["auto_execute"],
                 "source_excerpt": text[:200],
             },
-            expires_in_minutes=prediction["auto_execute"] and 15 or 60,
+            expires_in_minutes=15 if prediction["auto_execute"] else 60,
         )
 
         if prediction["auto_execute"]:
-            executed = False
-
+            executed = True
             if executor is not None:
                 try:
                     await executor(prediction, text)
-                    executed = True
                 except Exception:
-                    # Keep action as suggested so it can be surfaced for manual review.
+                    # Leave it as "suggested" so the user can still act on it.
                     executed = False
-            else:
-                # No executor was provided, so treat auto-execution as a local no-op success.
-                executed = True
-
-            if executed and action_id is not None and hasattr(store, "set_predicted_action_status"):
+            if executed and action_id is not None:
                 await store.set_predicted_action_status(action_id, "executed")
 
         created.append(prediction)
