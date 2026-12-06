@@ -47,6 +47,7 @@ _log_python_environment()
 
 from livekit import agents
 from livekit.agents import AgentSession, Agent, ConversationItemAddedEvent
+from livekit.agents.voice import room_io
 from livekit.plugins import google
 from prompts import AGENT_INSTRUCTION, SESSION_INSTRUCTION
 from security import env_flag
@@ -100,6 +101,9 @@ CHAT_PERSIST_QUEUE_SIZE = int(os.getenv("ADASHI_CHAT_PERSIST_QUEUE_SIZE", "200")
 PERSIST_ASSISTANT_MESSAGES = env_flag("ADASHI_PERSIST_ASSISTANT_MESSAGES")
 VOICE_STYLE_PROFILE = os.getenv("ADASHI_VOICE_STYLE", "executive").strip().lower()
 ENABLE_STARTUP_REPLY = env_flag("ADASHI_ENABLE_STARTUP_REPLY")
+# Frames from a shared screen or camera go to Google. Set to false to keep
+# them in the room even when the user shares.
+VIDEO_INPUT = env_flag("ADASHI_VIDEO_INPUT", True)
 
 REALTIME_CONNECT_TIMEOUT = float(os.getenv("ADASHI_REALTIME_CONNECT_TIMEOUT", "20"))
 REALTIME_CONNECT_MAX_RETRY = int(os.getenv("ADASHI_REALTIME_CONNECT_MAX_RETRY", "8"))
@@ -343,10 +347,17 @@ async def entrypoint(ctx: agents.JobContext):
             preemptive_generation=True,
         )
 
-    await session.start(
-        room=ctx.room,
-        agent=agent,
-    )
+    # LiveKit leaves video off unless asked. When on, the user's newest camera
+    # or screen-share track is sampled (about 1 fps while they speak, 0.3 fps
+    # otherwise) and sent to the model; nothing is sent until they share.
+    room_kwargs = {}
+    if VIDEO_INPUT:
+        if hasattr(room_io, "RoomOptions"):
+            room_kwargs["room_options"] = room_io.RoomOptions(video_input=True)
+        else:  # LiveKit 1.2.x
+            room_kwargs["room_input_options"] = room_io.RoomInputOptions(video_enabled=True)
+
+    await session.start(room=ctx.room, agent=agent, **room_kwargs)
 
     asyncio.create_task(_persist_worker())
 

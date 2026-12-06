@@ -28,6 +28,7 @@ vulnerability") instead of a public issue.
 | Threat | Mitigation | Code |
 | --- | --- | --- |
 | Indirect prompt injection asks the model to message someone or leak data | Third-party text fenced in `<untrusted>` blocks; prompt rule; confirmation and rate limits on sends | `security.untrusted`, `prompts.py`, `tools.send_email`, `whatsapp_tools.send_whatsapp_message` |
+| Instructions on a shared screen (a web page, a chat) steer the model | Prompt rule treats on-screen text like `<untrusted>` text; the same confirmation and rate limits on sends | `prompts.py`, `agent.py` |
 | SSRF to cloud metadata, the router, or this app's own API | http(s) only, public addresses only, every redirect re-checked, no credentials in URLs, size and time caps; Playwright navigation guard | `security.check_public_url`, `tools._fetch_public_html`, `ui_automation_tools._block_private_navigation` |
 | Running an arbitrary program through "open app" | Allowlist; unknown names are refused | `system_tools.APP_MAP` |
 | Killing every process with `taskkill /IM *` | Only allow-listed `.exe` names reach `taskkill` | `system_tools.close_application` |
@@ -64,6 +65,11 @@ controls above for more than they are.
   `X-Forwarded-For`, which a client controls when no proxy sets it.
 - **No user accounts.** Anyone who can reach the UI is the user. Keep it on
   loopback, or put an authenticating proxy in front before exposing it.
+- **Shared screens leave the machine.** Whatever is visible while you share,
+  notifications and password fields included, goes to Google as frames. Share
+  one window rather than the whole screen, or set `ADASHI_VIDEO_INPUT=0`.
+  Screen text cannot be fenced like web text, so the prompt rule is the only
+  guard against instructions shown on screen.
 - **Secrets at rest.** `.env` and `whatsapp_data/` are plain files. Rely on the
   Windows account and BitLocker to protect them.
 - **PostCSS advisory.** `npm audit` reports a high-severity PostCSS issue

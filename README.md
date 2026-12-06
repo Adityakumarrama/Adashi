@@ -1,7 +1,8 @@
 # Adashi
 
-A voice assistant for Windows that reads and drives desktop apps, reads and
-sends email and WhatsApp messages, and remembers things between sessions. It
+A voice assistant for Windows that sees a shared screen or camera, reads and
+drives desktop apps, reads and sends email and WhatsApp messages, and
+remembers things between sessions. It
 runs on LiveKit Agents with Gemini's realtime audio model; a Next.js page
 provides the mic, camera and screen-share controls and a small ops view.
 
@@ -48,10 +49,16 @@ by default. Each item below is one or more tools the model can call.
 - Takes a screenshot of the whole screen or the active window and saves it to
   `Pictures\Screenshots`.
 
+**Seeing the screen**
+- While you share your screen or camera from the web page, the model gets a
+  frame about once a second as you talk (0.3 fps when you are quiet), so it
+  can comment on code, a document or a video you have open. Nothing is sent
+  until you share; `ADASHI_VIDEO_INPUT=0` turns it off entirely.
+
 **Working inside other apps**
 - Lists open windows and reads the controls of a window (buttons, fields,
-  labels) through Windows UI Automation. This is how it knows what is on
-  screen.
+  labels) through Windows UI Automation. Clicks and typing go through this,
+  not through the video, which lags a little.
 - Clicks a control or types into a field in another app, by name.
 - Drives its own Chromium window through Playwright: open a page, read its
   text, click, type.
@@ -79,9 +86,6 @@ by default. Each item below is one or more tools the model can call.
   log, pending suggestions, and a skill registry with on/off switches.
 
 **Not there yet**
-- The page shares camera and screen into the LiveKit room, but the worker does
-  not pass video to the model (video input is off by default in LiveKit Agents
-  1.9). Everything it knows about the screen comes from UI Automation.
 - The skill switches are stored, but tools do not check them yet.
 - Desktop control needs a signed-in Windows session. In Docker those tools
   report themselves as unavailable.
@@ -131,7 +135,8 @@ LiveKit room  <---->  agent worker (agent.py, Gemini realtime)
   strictly and never returns database errors.
 - **Data handling.** Every table holding user content is pruned after
   `ADASHI_MEMORY_RETENTION_DAYS`. Typed messages and search queries are not
-  written to logs. Fonts are self-hosted, so opening the UI sends nothing to
+  written to logs. Screen and camera frames go to Gemini only while you share;
+  Adashi does not store them. Fonts are self-hosted, so opening the UI sends nothing to
   Google.
 - **Supply chain and build.** CI runs the unit tests, bandit, pip-audit and npm
   audit. Both container images run as non-root and keep `.env` files out.
