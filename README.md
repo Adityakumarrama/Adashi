@@ -1,15 +1,90 @@
 # Adashi
 
-A voice assistant for Windows that can see the screen, drive desktop apps,
-read and send email and WhatsApp messages, and remember things between
-sessions. It runs on LiveKit Agents with Gemini's realtime audio model; a
-Next.js page provides the mic, camera and screen-share controls and a small
-ops view.
+A voice assistant for Windows that reads and drives desktop apps, reads and
+sends email and WhatsApp messages, and remembers things between sessions. It
+runs on LiveKit Agents with Gemini's realtime audio model; a Next.js page
+provides the mic, camera and screen-share controls and a small ops view.
 
 An assistant that can type into apps and send messages on your behalf is an
 attractive target, so most of the engineering here is about limiting what a
 confused or manipulated model can do. The threat model and the list of known
 gaps are in [SECURITY.md](SECURITY.md).
+
+## What it can do
+
+You talk to it through the browser mic, or type in the web page, and it
+answers by voice. Gemini's native audio model handles speech in and out, so
+there is no separate speech-to-text or text-to-speech step. It speaks Hinglish
+by default. Each item below is one or more tools the model can call.
+
+**Conversation**
+- Realtime voice, plus a text box for typed messages.
+- Two personas: a sarcastic default and a calmer "executive" mode for work
+  questions. `ADASHI_VOICE_STYLE` picks the voice profile (`executive`,
+  `calm`, `roaster`, `concise`).
+- Drops the jokes and keeps answers short when you sound rushed ("urgent",
+  "deadline", "no time"). This is a keyword check, not sentiment analysis.
+
+**Web and research**
+- Web search through Tavily, and current weather for a city.
+- Reads a web page and summarises it, for example to brief you on a company
+  from its own site and recent news.
+
+**Email (Gmail)**
+- Reads the sender and subject of unread mail. Message bodies are not fetched.
+- Sends email, with an optional CC, after you confirm.
+
+**WhatsApp**
+- Sends a message to a contact after you confirm.
+- Reads unread chats and the recent history of one chat.
+- Works through the WhatsApp Desktop app, or WhatsApp Web as a fallback.
+
+**Windows control**
+- Opens and closes apps from a fixed list: browsers, Office, Teams, VS Code,
+  terminals, Spotify, Discord, VLC, WhatsApp, Settings and a few more
+  (`APP_MAP` in `system_tools.py`).
+- Volume, screen brightness and screen lock.
+- Reports CPU, RAM, disk and battery.
+- Takes a screenshot of the whole screen or the active window and saves it to
+  `Pictures\Screenshots`.
+
+**Working inside other apps**
+- Lists open windows and reads the controls of a window (buttons, fields,
+  labels) through Windows UI Automation. This is how it knows what is on
+  screen.
+- Clicks a control or types into a field in another app, by name.
+- Drives its own Chromium window through Playwright: open a page, read its
+  text, click, type.
+
+**Memory**
+- Saves things you ask it to remember and recalls them later, by meaning when
+  pgvector is installed and by keyword otherwise.
+- Searches past conversations, and loads the last few turns when a session
+  starts so it picks up where you left off.
+- Keeps structured entries (facts, preferences, goals, tasks, relationships)
+  and can merge duplicate memories.
+
+**Routines and suggestions**
+- "Morning briefing": unread mail, the weather, then opens the browser and
+  editor.
+- "Lock down": signs off and locks the screen.
+- Every two minutes it looks at recent requests for intents such as "open my
+  calendar" or "reply to this". A suggestion that is low risk and at least 90%
+  confident runs on its own (opening an allowed app, or saving a draft reply
+  to memory). Everything else waits in the dashboard for you to accept or
+  dismiss.
+
+**Ops dashboard**
+- Tool success rate, p95 latency and recent failures from the worker's event
+  log, pending suggestions, and a skill registry with on/off switches.
+
+**Not there yet**
+- The page shares camera and screen into the LiveKit room, but the worker does
+  not pass video to the model (video input is off by default in LiveKit Agents
+  1.9). Everything it knows about the screen comes from UI Automation.
+- The skill switches are stored, but tools do not check them yet.
+- Desktop control needs a signed-in Windows session. In Docker those tools
+  report themselves as unavailable.
 
 ## Layout
 
