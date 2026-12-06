@@ -1,51 +1,44 @@
-import logging
-import os
-import subprocess
+import asyncio
 import ctypes
 import datetime
 import difflib
-from livekit.agents import function_tool, RunContext
+import logging
+import os
+import subprocess
 from typing import Optional
-import asyncio
 
-REQUIRE_CONFIRMATION = os.getenv("ADASHI_REQUIRE_CONFIRMATION", "1").lower() in {"1", "true", "yes", "on"}
-CONFIRM_PHRASE = os.getenv("ADASHI_CONFIRM_PHRASE", "CONFIRM")
-ALLOW_WHATSAPP_WEB_FALLBACK = os.getenv("ADASHI_ALLOW_WHATSAPP_WEB_FALLBACK", "0").lower() in {"1", "true", "yes", "on"}
+from livekit.agents import RunContext, function_tool
 
+from security import confirmation_error, env_flag
 
-def _validate_confirmation(confirmation: Optional[str], action_name: str) -> Optional[str]:
-    if not REQUIRE_CONFIRMATION:
-        return None
-    if confirmation != CONFIRM_PHRASE:
-        return (
-            f"Safety check: '{action_name}' requires explicit confirmation. "
-            f"Repeat the tool call with confirmation='{CONFIRM_PHRASE}'."
-        )
-    return None
+log = logging.getLogger("adashi.system")
 
-# ── Optional dependency imports ──────────────────────────────────────
+ALLOW_WHATSAPP_WEB_FALLBACK = env_flag("ADASHI_ALLOW_WHATSAPP_WEB_FALLBACK")
+
+# Desktop libraries raise more than ImportError on headless hosts
+# (pyautogui raises KeyError without $DISPLAY), so catch broadly.
 try:
     import pyautogui
     from pywinauto import Desktop
-    pyautogui.FAILSAFE = False  # Disable fail-safe for headless/server use
     PYAUTOGUI_AVAILABLE = True
-except ImportError:
+except Exception:
     PYAUTOGUI_AVAILABLE = False
 
 try:
     import psutil
     PSUTIL_AVAILABLE = True
-except ImportError:
+except Exception:
     PSUTIL_AVAILABLE = False
 
 try:
     import screen_brightness_control as sbc
     SBC_AVAILABLE = True
-except ImportError:
+except Exception:
     SBC_AVAILABLE = False
 
 
-# ── Windows app name → executable mapping ────────────────────────────
+# The only things open_application may launch and close_application may
+# kill. Free-form names never reach the shell.
 APP_MAP = {
     # Browsers
     "chrome": "chrome.exe",
@@ -94,7 +87,7 @@ APP_MAP = {
 }
 
 
-def _open_whatsapp_desktop() -> tuple[bool, str]:
+def open_whatsapp_desktop() -> tuple[bool, str]:
     """Try common and discovered WhatsApp Desktop launch targets on Windows."""
 
     discovered_app_id = ""
@@ -149,9 +142,6 @@ def _open_whatsapp_desktop() -> tuple[bool, str]:
     return False, ""
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  1. OPEN APPLICATION
-# ═══════════════════════════════════════════════════════════════════════
 @function_tool()
 async def open_application(
     context: RunContext,  # type: ignore
@@ -167,14 +157,14 @@ async def open_application(
         app_key = app_name.lower().strip()
 
         if app_key in {"whatsapp", "whats app", "whatsapp desktop", "whatsapp app"}:
-            opened, target = _open_whatsapp_desktop()
+            opened, target = open_whatsapp_desktop()
             if opened:
-                logging.info(f"Opened application: {app_name} ({target})")
+                log.info(f"Opened application: {app_name} ({target})")
                 return "Successfully opened WhatsApp Desktop."
 
             if ALLOW_WHATSAPP_WEB_FALLBACK:
                 os.startfile("https://web.whatsapp.com/")
-                logging.info("Opened WhatsApp Web fallback after desktop launch attempts failed.")
+                log.info("Opened WhatsApp Web fallback after desktop launch attempts failed.")
                 return "WhatsApp Desktop wasn't launchable, so I opened WhatsApp Web as fallback."
 
             return (
@@ -183,30 +173,21 @@ async def open_application(
             )
 
         executable = APP_MAP.get(app_key)
-
         if not executable:
-            # Fuzzy match for existing mappings
             matches = difflib.get_close_matches(app_key, APP_MAP.keys(), n=1, cutoff=0.6)
             if matches:
-                suggested = matches[0]
-                return f"I couldn't find an application named '{app_name}'. Did you mean '{suggested}'? Try asking to open '{suggested}' instead."
-            
-            # If no fuzzy match, try to use the name as the executable directly
-            executable = app_key
+                return f"'{app_name}' is not on the allowed app list. Did you mean '{matches[0]}'?"
+            return f"'{app_name}' is not on the allowed app list."
 
-        # Uses native Windows ShellExecute bindings to search App Paths registry perfectly
         os.startfile(executable)
 
-        logging.info(f"Opened application: {app_name} ({executable})")
+        log.info(f"Opened application: {app_name} ({executable})")
         return f"Successfully opened {app_name}."
     except Exception as e:
-        logging.error(f"Error opening {app_name}: {e}")
+        log.error(f"Error opening {app_name}: {e}")
         return f"Failed to open {app_name}: {str(e)}"
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  2. CLOSE APPLICATION
-# ═══════════════════════════════════════════════════════════════════════
 @function_tool()
 async def close_application(
     context: RunContext,  # type: ignore
@@ -220,18 +201,16 @@ async def close_application(
         app_name: The name of the application to close (e.g. "Chrome", "Notepad").
         confirmation: Required for safety. Must match configured confirmation phrase.
     """
-    confirmation_error = _validate_confirmation(confirmation, "close application")
-    if confirmation_error:
-        return confirmation_error
+    refusal = confirmation_error(confirmation, "close application")
+    if refusal:
+        return refusal
+
+    executable = APP_MAP.get(app_name.lower().strip(), "")
+    if not executable.endswith(".exe"):
+        # Also stops "*" reaching taskkill /IM, which would match every process.
+        return f"'{app_name}' is not an application I am allowed to close."
 
     try:
-        app_key = app_name.lower().strip()
-        executable = APP_MAP.get(app_key, app_key)
-
-        # Ensure .exe extension for taskkill
-        if not executable.endswith(".exe"):
-            executable += ".exe"
-
         process = await asyncio.create_subprocess_exec(
             "taskkill", "/F", "/IM", executable,
             stdout=asyncio.subprocess.PIPE,
@@ -241,18 +220,15 @@ async def close_application(
         stdout, stderr = await process.communicate()
 
         if process.returncode == 0:
-            logging.info(f"Closed application: {app_name}")
+            log.info(f"Closed application: {app_name}")
             return f"Successfully closed {app_name}."
         else:
             return f"Could not close {app_name}. It may not be running."
     except Exception as e:
-        logging.error(f"Error closing {app_name}: {e}")
+        log.error(f"Error closing {app_name}: {e}")
         return f"Failed to close {app_name}: {str(e)}"
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  3. TAKE SCREENSHOT
-# ═══════════════════════════════════════════════════════════════════════
 @function_tool()
 async def take_screenshot(
     context: RunContext, dummy: str = "" # type: ignore
@@ -261,7 +237,7 @@ async def take_screenshot(
     Take a screenshot of the user's entire screen and save it to the Pictures/Screenshots folder.
     """
     if not PYAUTOGUI_AVAILABLE:
-        return "Screenshot feature is unavailable — pyautogui is not installed."
+        return "Screenshot feature is unavailable: pyautogui is not installed."
 
     try:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -274,16 +250,13 @@ async def take_screenshot(
         screenshot = await asyncio.to_thread(pyautogui.screenshot)
         await asyncio.to_thread(screenshot.save, filepath)
 
-        logging.info(f"Screenshot saved: {filepath}")
+        log.info(f"Screenshot saved: {filepath}")
         return f"Screenshot captured and saved to {filepath}."
     except Exception as e:
-        logging.error(f"Error taking screenshot: {e}")
+        log.error(f"Error taking screenshot: {e}")
         return f"Failed to take screenshot: {str(e)}"
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  3.1. GET FOCUSED WINDOW SCREENSHOT
-# ═══════════════════════════════════════════════════════════════════════
 @function_tool()
 async def get_focused_window_screenshot(
     context: RunContext, dummy: str = "" # type: ignore
@@ -293,7 +266,7 @@ async def get_focused_window_screenshot(
     Use this when you need to read small text or UI elements in a specific app (like VS Code or a browser).
     """
     if not PYAUTOGUI_AVAILABLE:
-        return "Screenshot feature is unavailable — dependencies not installed."
+        return "Screenshot feature is unavailable: dependencies not installed."
 
     try:
         # Use pywinauto to find the active window
@@ -314,16 +287,13 @@ async def get_focused_window_screenshot(
         screenshot = await asyncio.to_thread(pyautogui.screenshot, region=(rect.left, rect.top, rect.width(), rect.height()))
         await asyncio.to_thread(screenshot.save, filepath)
 
-        logging.info(f"Focused screenshot saved: {filepath}")
+        log.info(f"Focused screenshot saved: {filepath}")
         return f"Captured focused screenshot of the active window and saved to {filepath}."
     except Exception as e:
-        logging.error(f"Error taking focused screenshot: {e}")
+        log.error(f"Error taking focused screenshot: {e}")
         return f"Failed to take focused screenshot: {str(e)}"
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  4. CONTROL VOLUME
-# ═══════════════════════════════════════════════════════════════════════
 @function_tool()
 async def control_volume(
     context: RunContext,  # type: ignore
@@ -333,11 +303,11 @@ async def control_volume(
     Control the system volume on the user's Windows computer.
 
     Args:
-        action: What to do — "up" (increase ~10%), "down" (decrease ~10%),
+        action: What to do: "up" (increase ~10%), "down" (decrease ~10%),
                 "mute" (toggle mute), "max" (set to 100%), or "min" (set to 0%).
     """
     if not PYAUTOGUI_AVAILABLE:
-        return "Volume control is unavailable — pyautogui is not installed."
+        return "Volume control is unavailable: pyautogui is not installed."
 
     try:
         action = action.lower().strip()
@@ -366,13 +336,10 @@ async def control_volume(
             return "Invalid action. Use: 'up', 'down', 'mute', 'max', or 'min'."
 
     except Exception as e:
-        logging.error(f"Error controlling volume: {e}")
+        log.error(f"Error controlling volume: {e}")
         return f"Failed to control volume: {str(e)}"
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  5. SYSTEM INFO
-# ═══════════════════════════════════════════════════════════════════════
 @function_tool()
 async def get_system_info(
     context: RunContext, dummy: str = "" # type: ignore
@@ -381,7 +348,7 @@ async def get_system_info(
     Get current system information: CPU usage, RAM usage, disk usage, and battery status.
     """
     if not PSUTIL_AVAILABLE:
-        return "System info is unavailable — psutil is not installed."
+        return "System info is unavailable: psutil is not installed."
 
     try:
         # CPU
@@ -415,17 +382,14 @@ async def get_system_info(
             f"{battery_str}"
         )
 
-        logging.info(f"System info retrieved")
+        log.info("System info retrieved")
         return info
 
     except Exception as e:
-        logging.error(f"Error getting system info: {e}")
+        log.error(f"Error getting system info: {e}")
         return f"Failed to get system info: {str(e)}"
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  6. LOCK SCREEN
-# ═══════════════════════════════════════════════════════════════════════
 @function_tool()
 async def lock_screen(
     context: RunContext, dummy: str = "", confirmation: Optional[str] = None # type: ignore
@@ -433,22 +397,19 @@ async def lock_screen(
     """
     Lock the user's Windows computer screen immediately.
     """
-    confirmation_error = _validate_confirmation(confirmation, "lock screen")
-    if confirmation_error:
-        return confirmation_error
+    refusal = confirmation_error(confirmation, "lock screen")
+    if refusal:
+        return refusal
 
     try:
         ctypes.windll.user32.LockWorkStation()
-        logging.info("Screen locked by Adashi")
+        log.info("Screen locked by Adashi")
         return "Your screen has been locked."
     except Exception as e:
-        logging.error(f"Error locking screen: {e}")
+        log.error(f"Error locking screen: {e}")
         return f"Failed to lock screen: {str(e)}"
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  7. SCREEN BRIGHTNESS
-# ═══════════════════════════════════════════════════════════════════════
 @function_tool()
 async def control_brightness(
     context: RunContext,  # type: ignore
@@ -461,7 +422,7 @@ async def control_brightness(
         level: Brightness percentage from 0 (darkest) to 100 (brightest).
     """
     if not SBC_AVAILABLE:
-        return "Brightness control is unavailable — screen-brightness-control is not installed."
+        return "Brightness control is unavailable: screen-brightness-control is not installed."
 
     try:
         if not 0 <= level <= 100:
@@ -470,9 +431,9 @@ async def control_brightness(
         # SBC handles both laptop (WMI) and desktop (VCP/DDC) automatically
         await asyncio.to_thread(sbc.set_brightness, level)
         
-        logging.info(f"Brightness set to {level}% on all supported monitors.")
+        log.info(f"Brightness set to {level}% on all supported monitors.")
         return f"Screen brightness set to {level}%."
 
     except Exception as e:
-        logging.error(f"Error setting brightness: {e}")
+        log.error(f"Error setting brightness: {e}")
         return f"Could not set brightness: {str(e)}. This feature requires a monitor that supports DDC/CI or WMI."

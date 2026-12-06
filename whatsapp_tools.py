@@ -1,11 +1,18 @@
-import logging
 import asyncio
+import json
+import logging
 import os
 import re
 import time
-import json
-from livekit.agents import function_tool, RunContext
-from playwright.async_api import async_playwright, Page, BrowserContext
+from typing import Optional
+
+from livekit.agents import RunContext, function_tool
+from playwright.async_api import BrowserContext, Page, async_playwright
+
+from security import RateLimiter, confirmation_error, env_flag, literal_keys, untrusted
+from system_tools import open_whatsapp_desktop
+
+log = logging.getLogger("adashi.whatsapp")
 
 try:
     from pywinauto import Desktop
@@ -17,13 +24,16 @@ except Exception:
 _whatsapp_page: Page | None = None
 _whatsapp_context: BrowserContext | None = None
 _whatsapp_engine = None
-_whatsapp_lock = asyncio.Lock()  # Lock to prevent concurrent mutations
+_whatsapp_lock = asyncio.Lock()
+_send_limiter = RateLimiter(max_calls=10, window_seconds=300)
+MAX_MESSAGE_LENGTH = 4096
+MAX_CONTACT_LENGTH = 100
 
 WA_SHORT_TIMEOUT_MS = 5000
 WA_MED_TIMEOUT_MS = 10000
 
 WA_MODE = os.getenv("ADASHI_WHATSAPP_MODE", "desktop").lower().strip()
-WA_ALLOW_WEB_FALLBACK = os.getenv("ADASHI_ALLOW_WHATSAPP_WEB_FALLBACK", "0").lower() in {"1", "true", "yes", "on"}
+WA_ALLOW_WEB_FALLBACK = env_flag("ADASHI_ALLOW_WHATSAPP_WEB_FALLBACK")
 
 WA_DESKTOP_OPEN_TIMEOUT_S = int(os.getenv("ADASHI_WHATSAPP_DESKTOP_OPEN_TIMEOUT_S", "15"))
 WA_DESKTOP_PROFILE_PATH = os.getenv(
@@ -114,7 +124,7 @@ def _save_desktop_profile(profile: dict) -> None:
             json.dump(profile, fh, indent=2)
         _desktop_profile = profile
     except Exception as e:
-        logging.warning(f"Failed to save WhatsApp desktop profile: {e}")
+        log.warning(f"Failed to save WhatsApp desktop profile: {e}")
 
 
 def _find_by_signature(win, sig: dict | None):
@@ -164,32 +174,6 @@ def _desktop_get_search_box_sync(win):
     return edits[0] if edits else None
 
 
-def _desktop_launch_targets() -> list[str]:
-    targets = [
-        "shell:AppsFolder\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
-        "whatsapp:",
-    ]
-    local_exe = os.path.join(os.environ.get("LOCALAPPDATA", ""), "WhatsApp", "WhatsApp.exe")
-    if local_exe:
-        targets.append(local_exe)
-    return targets
-
-
-def _desktop_open_whatsapp_sync() -> tuple[bool, str]:
-    for target in _desktop_launch_targets():
-        try:
-            if target.endswith("WhatsApp.exe") and not os.path.exists(target):
-                continue
-            if target.startswith("shell:AppsFolder"):
-                os.system(f'start "" explorer.exe "{target}"')
-            else:
-                os.startfile(target)
-            return True, target
-        except Exception:
-            continue
-    return False, ""
-
-
 def _desktop_get_window_sync(timeout_s: int = WA_DESKTOP_OPEN_TIMEOUT_S):
     if not PYWINAUTO_AVAILABLE:
         return None
@@ -221,7 +205,7 @@ def _desktop_select_chat_sync(win, contact_name: str) -> tuple[bool, str]:
 
         send_keys("^a{BACKSPACE}")
         time.sleep(0.15)
-        send_keys(contact_name, with_spaces=True, pause=0.01)
+        send_keys(literal_keys(contact_name), with_spaces=True, pause=0.01)
         time.sleep(0.3)
 
         try:
@@ -275,7 +259,7 @@ def _desktop_get_message_box_sync(win):
 
 
 def _desktop_send_message_sync(contact_name: str, message: str) -> tuple[bool, str]:
-    opened, used = _desktop_open_whatsapp_sync()
+    opened, used = open_whatsapp_desktop()
     if not opened:
         return False, "Could not launch WhatsApp Desktop targets."
 
@@ -302,7 +286,7 @@ def _desktop_send_message_sync(contact_name: str, message: str) -> tuple[bool, s
             except Exception:
                 win.set_focus()
 
-        send_keys(message, with_spaces=True, pause=0.005)
+        send_keys(literal_keys(message), with_spaces=True, pause=0.005)
         send_keys("{ENTER}")
         return True, f"desktop_target={used}"
     except Exception as e:
@@ -342,7 +326,7 @@ def _desktop_extract_recent_lines_sync(win, limit: int) -> list[str]:
 
 
 def _desktop_get_chat_history_sync(contact_name: str, limit: int) -> tuple[bool, list[str] | str]:
-    opened, _ = _desktop_open_whatsapp_sync()
+    opened, _ = open_whatsapp_desktop()
     if not opened:
         return False, "Could not launch WhatsApp Desktop targets."
 
@@ -370,7 +354,7 @@ def _is_unread_chat_item_name(name: str) -> bool:
 
 
 def _desktop_read_unread_sync(max_chats: int = 5) -> list[dict]:
-    opened, _ = _desktop_open_whatsapp_sync()
+    opened, _ = open_whatsapp_desktop()
     if not opened:
         return []
 
@@ -437,7 +421,7 @@ def _desktop_calibrate_sync(force: bool = False) -> tuple[bool, str]:
     if existing and not force:
         return True, "Desktop profile already exists."
 
-    opened, used = _desktop_open_whatsapp_sync()
+    opened, used = open_whatsapp_desktop()
     if not opened:
         return False, "Could not launch WhatsApp Desktop targets for calibration."
 
@@ -541,7 +525,7 @@ def _desktop_collect_diagnostics_sync() -> tuple[bool, dict | str]:
     if not PYWINAUTO_AVAILABLE:
         return False, "pywinauto is not available in the environment."
 
-    opened, used = _desktop_open_whatsapp_sync()
+    opened, used = open_whatsapp_desktop()
     if not opened:
         return False, "Could not launch WhatsApp Desktop targets for diagnostics."
 
@@ -622,7 +606,7 @@ async def _is_page_alive() -> bool:
     if _whatsapp_page is None or _whatsapp_context is None:
         return False
     try:
-        # A lightweight probe — if the page is closed this will throw
+        # A lightweight probe: if the page is closed this will throw
         await _whatsapp_page.evaluate("() => document.title")
         return True
     except Exception:
@@ -656,7 +640,7 @@ async def _recover_page_from_context() -> Page | None:
 async def _cleanup_whatsapp():
     """Safely tear down stale Playwright resources."""
     global _whatsapp_page, _whatsapp_context, _whatsapp_engine
-    logging.warning("Cleaning up stale WhatsApp browser resources...")
+    log.warning("Cleaning up stale WhatsApp browser resources...")
     _whatsapp_page = None
     try:
         if _whatsapp_context:
@@ -681,7 +665,7 @@ async def _ensure_whatsapp() -> Page | None:
     if recovered and await _is_page_alive():
         return recovered
 
-    # Page is dead or missing — clean up and reinitialize
+    # Page is dead or missing: clean up and reinitialize
     await _cleanup_whatsapp()
     return await init_whatsapp()
 
@@ -713,7 +697,7 @@ async def _clear_editable(page: Page, locator) -> None:
 
 
 async def _open_chat_by_contact(page: Page, contact_name: str) -> tuple[bool, str]:
-    """Search and open a chat by name using robust selector fallbacks."""
+    """Search and open a chat by name. Several selectors are tried because WhatsApp Web markup changes often."""
     search_box = await _find_first_visible(page, WA_SEARCH_SELECTORS)
     if not search_box:
         return False, "Failed to locate WhatsApp search input."
@@ -722,11 +706,13 @@ async def _open_chat_by_contact(page: Page, contact_name: str) -> tuple[bool, st
     await search_box.fill(contact_name, timeout=WA_SHORT_TIMEOUT_MS)
     await page.wait_for_timeout(900)
 
-    # Prefer explicit result click over Enter to avoid selecting stale chat.
+    # Click the exact result rather than pressing Enter, which can pick a
+    # stale chat. The name is quoted so it cannot break out of the selector.
+    quoted = json.dumps(contact_name)
     candidate_selectors = [
-        f'span[title="{contact_name}"]',
-        f'div[title="{contact_name}"]',
-        f'#pane-side div[role="listitem"]:has-text("{contact_name}")',
+        f"span[title={quoted}]",
+        f"div[title={quoted}]",
+        f'#pane-side div[role="listitem"]:has-text({quoted})',
     ]
 
     for sel in candidate_selectors:
@@ -774,45 +760,62 @@ async def init_whatsapp():
         existing = await _recover_page_from_context()
         if existing:
             _whatsapp_page = existing
-            logging.info("WhatsApp Web context recovered.")
+            log.info("WhatsApp Web context recovered.")
             return _whatsapp_page
 
         _whatsapp_page = await _whatsapp_context.new_page()
         await _whatsapp_page.goto("https://web.whatsapp.com/")
-        logging.info("WhatsApp Web opened. Waiting for login/QR scan...")
+        log.info("WhatsApp Web opened. Waiting for login/QR scan...")
         
         # Wait up to 60 seconds for the chat list side panel (indicates successful login)
         await _whatsapp_page.wait_for_selector('div[id="pane-side"]', timeout=60000)
-        logging.info("WhatsApp Web authenticated!")
+        log.info("WhatsApp Web authenticated!")
         return _whatsapp_page
     except Exception as e:
-        logging.error(f"Failed to initialize WhatsApp Web: {e}")
+        log.error(f"Failed to initialize WhatsApp Web: {e}")
         await _cleanup_whatsapp()
         return None
 
 
 @function_tool()
-async def send_whatsapp_message(context: RunContext, contact_name: str, message: str) -> str:
+async def send_whatsapp_message(
+    context: RunContext,  # type: ignore
+    contact_name: str,
+    message: str,
+    confirmation: Optional[str] = None,
+) -> str:
     """
-    Send a WhatsApp message to a specific contact or group.
-    Use this precisely when the user dictates a message to send to someone.
+    Send a WhatsApp message to a contact or group. Use it only when the user
+    dictates a message; read it back and get their approval before calling.
     Args:
         contact_name: The exact name of the contact as saved in the phone.
         message: The text message to send.
+        confirmation: Required. Must match the configured confirmation phrase.
     """
     global _whatsapp_page
+    refusal = confirmation_error(confirmation, "send WhatsApp message")
+    if refusal:
+        return refusal
+    contact_name = contact_name.strip()
+    if not contact_name or len(contact_name) > MAX_CONTACT_LENGTH:
+        return "Invalid contact name."
+    if not message or len(message) > MAX_MESSAGE_LENGTH:
+        return f"Message must be 1 to {MAX_MESSAGE_LENGTH} characters."
+    if not _send_limiter.allow():
+        return "Rate limit reached: too many WhatsApp messages sent recently."
+
     async with _whatsapp_lock:
         if _desktop_should_be_primary() and PYWINAUTO_AVAILABLE:
             await asyncio.to_thread(_desktop_calibrate_sync, False)
             ok, detail = await asyncio.to_thread(_desktop_send_message_sync, contact_name, message)
             if ok:
-                logging.info(f"Sent WhatsApp desktop message to {contact_name}")
+                log.info(f"Sent WhatsApp desktop message to {contact_name}")
                 return f"Successfully sent WhatsApp desktop message to {contact_name}."
 
             if not WA_ALLOW_WEB_FALLBACK and WA_MODE != "web":
                 return f"Desktop WhatsApp send failed: {detail}"
 
-            logging.warning(f"Desktop WhatsApp send failed, using web fallback: {detail}")
+            log.warning(f"Desktop WhatsApp send failed, using web fallback: {detail}")
 
         _whatsapp_page = await _ensure_whatsapp()
         if not _whatsapp_page:
@@ -834,13 +837,13 @@ async def send_whatsapp_message(context: RunContext, contact_name: str, message:
             
             # Press Enter to send
             await message_box.press("Enter", timeout=WA_SHORT_TIMEOUT_MS)
-            logging.info(f"Sent WhatsApp message to {contact_name}")
+            log.info(f"Sent WhatsApp message to {contact_name}")
             
             # Press Escape to close chat and reset search
             await _whatsapp_page.keyboard.press("Escape")
             return f"Successfully sent WhatsApp message to {contact_name}."
         except Exception as e:
-            logging.error(f"Error sending WhatsApp: {e}")
+            log.error(f"Error sending WhatsApp: {e}")
             # If the error is due to a closed page, mark for reconnect next time
             if "closed" in str(e).lower():
                 await _cleanup_whatsapp()
@@ -887,7 +890,7 @@ async def check_new_messages():
                     
                     await _whatsapp_page.keyboard.press("Escape")
                 except Exception as inner_e:
-                    logging.error(f"Error parsing unread chat: {inner_e}")
+                    log.error(f"Error parsing unread chat: {inner_e}")
                     continue
         except Exception as e:
             if "closed" in str(e).lower():
@@ -911,12 +914,12 @@ async def get_chat_history(context: RunContext, contact_name: str, limit: int = 
             if ok:
                 lines = lines_or_err if isinstance(lines_or_err, list) else []
                 formatted = "\n".join(f"[{contact_name}]: {line}" for line in lines)
-                return f"Recent desktop history with {contact_name}:\n{formatted}"
+                return f"Recent desktop history with {contact_name}:\n" + untrusted("whatsapp", formatted)
 
             if not WA_ALLOW_WEB_FALLBACK and WA_MODE != "web":
                 return f"Desktop WhatsApp history failed: {lines_or_err}"
 
-            logging.warning(f"Desktop chat history failed, using web fallback: {lines_or_err}")
+            log.warning(f"Desktop chat history failed, using web fallback: {lines_or_err}")
 
         _whatsapp_page = await _ensure_whatsapp()
         if not _whatsapp_page:
@@ -942,12 +945,12 @@ async def get_chat_history(context: RunContext, contact_name: str, limit: int = 
             
             for el in recent_elements:
                 try:
-                    role = "Assistant" if "message-out" in (await el.get_attribute("class") or "") else contact_name
+                    role = "You" if "message-out" in (await el.get_attribute("class") or "") else contact_name
                     text_el = el.locator('span.selectable-text')
                     if await text_el.count() > 0:
                         content = await text_el.first.inner_text()
                         history.append(f"[{role}]: {content}")
-                except:
+                except Exception:
                     continue
 
             await _whatsapp_page.keyboard.press("Escape")
@@ -955,7 +958,7 @@ async def get_chat_history(context: RunContext, contact_name: str, limit: int = 
             if not history:
                 return f"Could not extract text from messages in '{contact_name}'."
                 
-            return f"Recent history with {contact_name}:\n" + "\n".join(history)
+            return f"Recent history with {contact_name}:\n" + untrusted("whatsapp", "\n".join(history))
             
         except Exception as e:
             if "closed" in str(e).lower():
@@ -979,10 +982,7 @@ async def read_whatsapp_messages(context: RunContext, dummy: str = "") -> str:  
             await asyncio.to_thread(_desktop_calibrate_sync, False)
             messages = await asyncio.to_thread(_desktop_read_unread_sync, 5)
             if messages:
-                result = "Here are your unread WhatsApp desktop messages:\n"
-                for msg in messages:
-                    result += f"- From {msg['sender']}: {msg['message']}\n"
-                return result
+                return "Here are your unread WhatsApp desktop messages:\n" + _format_unread(messages)
 
             if not WA_ALLOW_WEB_FALLBACK and WA_MODE != "web":
                 return "No unread WhatsApp desktop messages found (or desktop unread scan is unavailable)."
@@ -995,9 +995,8 @@ async def read_whatsapp_messages(context: RunContext, dummy: str = "") -> str:  
     if not messages:
         return "You have no new unread messages on WhatsApp."
         
-    # Format into a readable string
-    result = "Here are your unread WhatsApp messages:\n"
-    for msg in messages:
-        result += f"- From {msg['sender']}: {msg['message']}\n"
-        
-    return result
+    return "Here are your unread WhatsApp messages:\n" + _format_unread(messages)
+
+
+def _format_unread(messages: list[dict]) -> str:
+    return untrusted("whatsapp", "\n".join(f"- From {m['sender']}: {m['message']}" for m in messages))

@@ -1,18 +1,49 @@
-import os
-import logging
 import asyncio
-import asyncpg
 import json
+import logging
+import os
 from typing import Any
-from livekit.agents import function_tool, RunContext
+
+import asyncpg
 from google import genai
+from livekit.agents import RunContext, function_tool
 from pgvector.asyncpg import register_vector
+
+from security import env_flag
+
+log = logging.getLogger("adashi.memory")
 
 MEMORY_RETENTION_DAYS = int(os.getenv("ADASHI_MEMORY_RETENTION_DAYS", "90"))
 MAX_MEMORY_CONTENT_LENGTH = int(os.getenv("ADASHI_MAX_MEMORY_CONTENT_LENGTH", "2000"))
-ENABLE_CHAT_EMBEDDINGS = os.getenv("ADASHI_ENABLE_CHAT_EMBEDDINGS", "0").lower() in {"1", "true", "yes", "on"}
+MAX_CHAT_MESSAGE_LENGTH = 10_000
+ENABLE_CHAT_EMBEDDINGS = env_flag("ADASHI_ENABLE_CHAT_EMBEDDINGS")
 EMBEDDING_TIMEOUT_SECONDS = float(os.getenv("ADASHI_EMBEDDING_TIMEOUT_SECONDS", "4"))
-PREDICTION_LOOKBACK_HOURS = int(os.getenv("ADASHI_PREDICTION_LOOKBACK_HOURS", "24"))
+EMBEDDING_DIMENSIONS = 768
+WINDOW_MINUTES = {"5m": 5, "1h": 60, "24h": 24 * 60}
+
+# Every table that holds user content or behaviour, pruned on the same clock.
+RETENTION_TABLES = (
+    "memories",
+    "chat_history",
+    "runtime_events",
+    "predictive_signals",
+    "predicted_actions",
+    "screen_context_events",
+)
+
+
+async def _register_vector(conn: asyncpg.Connection) -> None:
+    try:
+        await register_vector(conn)
+    except Exception:
+        pass  # extension not installed yet; _create_pool handles the fallback
+
+
+def _like_pattern(query: str) -> str:
+    """Substring pattern with the user's own % and _ matched literally."""
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
 
 class MemoryStore:
     def __init__(self):
@@ -28,80 +59,75 @@ class MemoryStore:
     def _get_pool(self) -> asyncpg.Pool | None:
         return self._pools.get(self._loop_key())
 
+    async def _pool(self) -> asyncpg.Pool | None:
+        pool = self._get_pool()
+        if not pool:
+            await self.init()
+            pool = self._get_pool()
+        return pool
+
     async def _get_embedding(self, text: str) -> list[float]:
         """Generate a vector embedding for the given text using Gemini."""
         if not self.genai_client:
             api_key = os.getenv("GOOGLE_API_KEY")
             if not api_key:
-                logging.error("GOOGLE_API_KEY not found. Cannot generate embeddings.")
+                log.error("GOOGLE_API_KEY not found. Cannot generate embeddings.")
                 return []
             self.genai_client = genai.Client(api_key=api_key)
 
         try:
-            # Using 'models/gemini-embedding-001' based on the API list_models audit
+            # The model returns 3072 dims by default; the column is vector(768).
             result = await asyncio.wait_for(
                 asyncio.to_thread(
                     self.genai_client.models.embed_content,
                     model="models/gemini-embedding-001",
                     contents=text,
+                    config={"output_dimensionality": EMBEDDING_DIMENSIONS},
                 ),
                 timeout=EMBEDDING_TIMEOUT_SECONDS,
             )
             return result.embeddings[0].values
         except asyncio.TimeoutError:
-            logging.warning("Embedding request timed out; continuing without embedding.")
+            log.warning("Embedding request timed out; continuing without embedding.")
             return []
         except Exception as e:
-            logging.error(f"Failed to generate embedding: {e}")
+            log.error(f"Failed to generate embedding: {e}")
             return []
 
     async def init(self):
         loop_key = self._loop_key()
-        if loop_key not in self._init_locks:
-            self._init_locks[loop_key] = asyncio.Lock()
+        lock = self._init_locks.setdefault(loop_key, asyncio.Lock())
+        async with lock:
+            if loop_key not in self._pools:
+                await self._create_pool(loop_key)
 
-        async with self._init_locks[loop_key]:
-            if loop_key in self._pools:
-                return
-
-        # Re-read from environment if not set during __init__
+    async def _create_pool(self, loop_key: int):
         if not self.db_url:
             self.db_url = os.getenv("DATABASE_URL")
-            
+
         if not self.db_url:
-            logging.warning("DATABASE_URL not set. Memory store will be offline.")
+            log.warning("DATABASE_URL not set. Memory store will be offline.")
             return
 
         try:
-            pool = await asyncpg.create_pool(
-                self.db_url,
-                min_size=1,
-                max_size=5
-            )
+            # The vector codec is per connection, so every pooled connection
+            # registers it, not just the one that ran CREATE EXTENSION.
+            pool = await asyncpg.create_pool(self.db_url, min_size=1, max_size=5, init=_register_vector)
+            self._pools[loop_key] = pool
 
-            # If another coroutine initialized first, reuse its pool and stop.
-            existing_pool = self._pools.setdefault(loop_key, pool)
-            if existing_pool is not pool:
-                await pool.close()
-                return
-            
-            # Create memories table with vector support
             async with pool.acquire() as conn:
                 try:
                     await conn.execute('CREATE EXTENSION IF NOT EXISTS vector')
                     await register_vector(conn)
                     self.vector_available = True
-                    logging.info("pgvector extension detected and enabled.")
+                    log.info("pgvector extension detected and enabled.")
                 except Exception as e:
                     self.vector_available = False
-                    logging.warning(f"pgvector extension not available: {e}. Falling back to Keyword Search mode.")
-                
-                # Use TEXT for embedding column if vector is not available, or just keeping it as vector if PG allows the type without the extension (unlikely)
-                # Actually, standard practice: keep it as vector if possible, but handle the operator failure later.
-                # If the extension is missing, we CANNOT use the 'vector' type in CREATE TABLE.
-                
-                emb_type = "vector(768)" if self.vector_available else "text"
-                
+                    log.warning(f"pgvector extension not available: {e}. Falling back to keyword search.")
+
+                # Without pgvector the type does not exist, so embeddings are kept as text.
+                emb_type = f"vector({EMBEDDING_DIMENSIONS})" if self.vector_available else "text"
+
                 await conn.execute(f'''
                     CREATE TABLE IF NOT EXISTS memories (
                         id SERIAL PRIMARY KEY,
@@ -116,8 +142,7 @@ class MemoryStore:
                 await conn.execute('''
                     CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id);
                 ''')
-                
-                # Update chat_history table for semantic context recovery
+
                 await conn.execute(f'''
                     CREATE TABLE IF NOT EXISTS chat_history (
                         id SERIAL PRIMARY KEY,
@@ -139,7 +164,6 @@ class MemoryStore:
                     CREATE INDEX IF NOT EXISTS idx_chat_history_created_at ON chat_history(created_at);
                 ''')
 
-                # Reliability dashboard foundation
                 await conn.execute('''
                     CREATE TABLE IF NOT EXISTS runtime_events (
                         id SERIAL PRIMARY KEY,
@@ -159,7 +183,6 @@ class MemoryStore:
                     CREATE INDEX IF NOT EXISTS idx_runtime_events_component ON runtime_events(component);
                 ''')
 
-                # Predictive assistant foundation
                 await conn.execute('''
                     CREATE TABLE IF NOT EXISTS predictive_signals (
                         id SERIAL PRIMARY KEY,
@@ -192,7 +215,6 @@ class MemoryStore:
                     CREATE INDEX IF NOT EXISTS idx_predicted_actions_user_status ON predicted_actions(user_id, status, created_at DESC);
                 ''')
 
-                # Skill marketplace foundation
                 await conn.execute('''
                     CREATE TABLE IF NOT EXISTS skill_registry (
                         skill_id TEXT PRIMARY KEY,
@@ -216,7 +238,6 @@ class MemoryStore:
                     );
                 ''')
 
-                # Real-time screen understanding foundation
                 await conn.execute('''
                     CREATE TABLE IF NOT EXISTS screen_context_events (
                         id SERIAL PRIMARY KEY,
@@ -231,7 +252,6 @@ class MemoryStore:
                     CREATE INDEX IF NOT EXISTS idx_screen_context_events_created ON screen_context_events(created_at DESC);
                 ''')
 
-                # Memory 2.0 foundation
                 await conn.execute('''
                     CREATE TABLE IF NOT EXISTS memory_entities (
                         entity_id SERIAL PRIMARY KEY,
@@ -269,7 +289,6 @@ class MemoryStore:
                     );
                 ''')
 
-                # Seed default marketplace skills safely
                 await conn.execute('''
                     INSERT INTO skill_registry (skill_id, name, version, category, permissions, enabled, schema_json)
                     VALUES
@@ -279,13 +298,14 @@ class MemoryStore:
                     ON CONFLICT (skill_id) DO NOTHING;
                 ''')
                 await self._prune_old_records(conn)
-            logging.info("PostgreSQL MemoryStore initialized successfully.")
+            log.info("PostgreSQL MemoryStore initialized successfully.")
         except Exception as e:
-            # In concurrent startup, duplicate index creation can still race; verify schema and continue.
+            # Each LiveKit job is its own process, so two workers can still race
+            # on CREATE ... IF NOT EXISTS. The schema exists either way.
             if "pg_class_relname_nsp_index" in str(e) or "already exists" in str(e):
-                logging.warning(f"MemoryStore init race detected and ignored: {e}")
+                log.warning(f"MemoryStore init race detected and ignored: {e}")
                 return
-            logging.error(f"Failed to initialize MemoryStore: {e}")
+            log.error(f"Failed to initialize MemoryStore: {e}")
             pool = self._pools.pop(loop_key, None)
             if pool:
                 try:
@@ -294,38 +314,30 @@ class MemoryStore:
                     pass
 
     async def _prune_old_records(self, conn: asyncpg.Connection):
-        """Delete stale records according to retention policy."""
+        """Delete everything older than the retention window."""
         try:
-            await conn.execute(
-                "DELETE FROM memories WHERE created_at < NOW() - ($1::int * INTERVAL '1 day')",
-                MEMORY_RETENTION_DAYS,
-            )
-            await conn.execute(
-                "DELETE FROM chat_history WHERE created_at < NOW() - ($1::int * INTERVAL '1 day')",
-                MEMORY_RETENTION_DAYS,
-            )
+            for table in RETENTION_TABLES:  # fixed names, never user input
+                query = f"DELETE FROM {table} WHERE created_at < NOW() - make_interval(days => $1::int)"  # nosec B608
+                await conn.execute(query, MEMORY_RETENTION_DAYS)
         except Exception as e:
-            logging.warning(f"Retention prune failed: {e}")
+            log.warning(f"Retention prune failed: {e}")
 
     async def save_memory(self, user_id: str, content: str, category: str = "general") -> bool:
         if not content or len(content) > MAX_MEMORY_CONTENT_LENGTH:
-            logging.warning("Memory save rejected due to invalid content length.")
+            log.warning("Memory save rejected due to invalid content length.")
             return False
 
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return False
-            
+
         try:
             embedding = await self._get_embedding(content)
-            # Convert list to string if vector extension is missing (TEXT column)
+            # Without pgvector the column is text.
             db_embedding = embedding
             if embedding and not self.vector_available:
                 db_embedding = str(embedding)
-                
+
             async with pool.acquire() as conn:
                 await conn.execute('''
                     INSERT INTO memories (user_id, content, category, embedding)
@@ -333,21 +345,17 @@ class MemoryStore:
                 ''', user_id, content, category, db_embedding if db_embedding else None)
             return True
         except Exception as e:
-            logging.error(f"Failed to save memory: {e}")
+            log.error(f"Failed to save memory: {e}")
             return False
 
     async def recall_memories(self, user_id: str, query: str = None, limit: int = 5) -> str:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return "Memory system is currently offline."
-            
+
         try:
             async with pool.acquire() as conn:
                 if query:
-                    # Semantic Search using Cosine Distance (<=>) if available
                     embedding = await self._get_embedding(query)
                     if embedding and self.vector_available:
                         rows = await conn.fetch('''
@@ -357,54 +365,49 @@ class MemoryStore:
                             LIMIT $3
                         ''', user_id, embedding, limit)
                     else:
-                        # Fallback to ILIKE if embedding fails or vector extension missing
                         rows = await conn.fetch('''
                             SELECT content, created_at FROM memories
                             WHERE user_id = $1 AND content ILIKE $2
                             ORDER BY created_at DESC
                             LIMIT $3
-                        ''', user_id, f'%{query}%', limit)
+                        ''', user_id, _like_pattern(query), limit)
                 else:
-                    # Get recent
                     rows = await conn.fetch('''
                         SELECT content, created_at FROM memories
                         WHERE user_id = $1
                         ORDER BY created_at DESC
                         LIMIT $2
                     ''', user_id, limit)
-                
+
                 if not rows:
                     return "No relevant memories found."
-                
+
                 result = "Here is what I remember:\n"
                 for i, row in enumerate(rows, 1):
                     result += f"{i}. {row['content']}\n"
                 return result
         except Exception as e:
-            logging.error(f"Failed to recall memories: {e}")
-            return f"Error recalling memories: {e}"
+            log.error(f"Failed to recall memories: {e}")
+            return "Could not search memories right now."
 
     async def append_chat_message(self, session_id: str, role: str, content: str) -> bool:
         """Save a message to the chat history."""
-        if not content or len(content) > 10000:
+        if not content or len(content) > MAX_CHAT_MESSAGE_LENGTH:
             return False
 
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return False
-            
+
         try:
             embedding = []
             if ENABLE_CHAT_EMBEDDINGS and self.vector_available:
                 embedding = await self._get_embedding(content)
-            # Convert list to string if vector extension is missing (TEXT column)
+            # Without pgvector the column is text.
             db_embedding = embedding
             if embedding and not self.vector_available:
                 db_embedding = str(embedding)
-                
+
             async with pool.acquire() as conn:
                 await conn.execute('''
                     INSERT INTO chat_history (session_id, role, content, embedding)
@@ -412,48 +415,39 @@ class MemoryStore:
                 ''', session_id, role, content, db_embedding if db_embedding else None)
             return True
         except Exception as e:
-            logging.error(f"Failed to append chat message: {e}")
+            log.error(f"Failed to append chat message: {e}")
             return False
 
     async def get_recent_history(self, session_id: str, limit: int = 10) -> list:
         """Retrieve the most recent N messages from the chat history."""
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return []
-            
+
         try:
             async with pool.acquire() as conn:
-                # Fetch recent messages (descending), then reverse to get chronological order
                 rows = await conn.fetch('''
                     SELECT role, content FROM chat_history
                     WHERE session_id = $1
                     ORDER BY created_at DESC
                     LIMIT $2
                 ''', session_id, limit)
-                
-                # Reverse to chronological
+
                 return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
         except Exception as e:
-            logging.error(f"Failed to retrieve chat history: {e}")
+            log.error(f"Failed to retrieve chat history: {e}")
             return []
 
     async def search_chat_history(self, session_id: str, query: str, limit: int = 10) -> str:
         """Search the entire chat history for a keyword."""
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return "Memory system is currently offline."
-            
+
         try:
             async with pool.acquire() as conn:
                 embedding = await self._get_embedding(query)
                 if embedding and self.vector_available and ENABLE_CHAT_EMBEDDINGS:
-                    # Semantic Search on Chat History
                     rows = await conn.fetch('''
                         SELECT role, content, created_at, embedding <=> $2 AS distance FROM chat_history
                         WHERE session_id = $1
@@ -461,65 +455,58 @@ class MemoryStore:
                         LIMIT $3
                     ''', session_id, embedding, limit)
                 else:
-                    # Fallback to ILIKE
                     rows = await conn.fetch('''
                         SELECT role, content, created_at FROM chat_history
                         WHERE session_id = $1 AND content ILIKE $2
                         ORDER BY created_at DESC
                         LIMIT $3
-                    ''', session_id, f'%{query}%', limit)
-                
+                    ''', session_id, _like_pattern(query), limit)
+
                 if not rows:
                     return f"No mentions of '{query}' found in past conversations."
-                
+
                 result = f"Past conversations regarding '{query}':\n"
                 for i, row in enumerate(rows, 1):
                     result += f"{i}. [{row['role'].upper()}] (At {row['created_at'].strftime('%Y-%m-%d %H:%M')}): {row['content']}\n"
                 return result
         except Exception as e:
-            logging.error(f"Failed to search chat history: {e}")
-            return f"Error searching chat history: {e}"
+            log.error(f"Failed to search chat history: {e}")
+            return "Could not search chat history right now."
 
-    async def optimize_memory_store(self, user_id: str = "default_user") -> str:
-        """Analyze and clean up the memory store by merging redundant facts."""
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+    async def optimize_memory_store(self, user_id: str) -> str:
+        """Drop near-duplicate memories (cosine distance < 0.1) for one user."""
+        pool = await self._pool()
         if not pool:
             return "Memory system offline."
-            
+
         if not self.vector_available:
-            logging.info("Optimization skipped: 'vector' extension not found on server.")
+            log.info("Optimization skipped: 'vector' extension not found on server.")
             return "Optimization skipped. (Keyword Mode active)"
 
         try:
             async with pool.acquire() as conn:
-                # 1. Semantic Deduplication
-                # Find pairs of memories that are extremely similar
                 rows = await conn.fetch('''
-                    SELECT m1.id as id1, m2.id as id2, m1.content as c1, m2.content as c2 
+                    SELECT m1.id as id1, m2.id as id2, m1.content as c1, m2.content as c2
                     FROM memories m1, memories m2
-                    WHERE m1.id < m2.id 
+                    WHERE m1.id < m2.id
                     AND m1.user_id = $1 AND m2.user_id = $1
                     AND m1.embedding <=> m2.embedding < 0.1
                     LIMIT 10
                 ''', user_id)
-                
-                merged_count = 0
-                for row in rows:
-                    # Merge logic: Keep the one with more information or just the first one
-                    # In a real scenario, we might ask Gemini to merge the text
-                    await conn.execute('DELETE FROM memories WHERE id = $1', row['id2'])
-                    merged_count += 1
-                
-                # 2. History Archiving
-                # For this demo, we'll just log the potential cleanup
-                logging.info(f"Memory optimization complete. Merged {merged_count} redundant facts.")
-                return f"Optimization complete! I've merged {merged_count} redundant memories to keep my brain sharp."
+
+                # NOTE: keeps the older row of each pair; asking the model to
+                # merge the two texts would preserve more detail.
+                duplicate_ids = list({row["id2"] for row in rows})
+                await conn.execute(
+                    "DELETE FROM memories WHERE id = ANY($1::int[]) AND user_id = $2",
+                    duplicate_ids,
+                    user_id,
+                )
+                log.info(f"Removed {len(duplicate_ids)} duplicate memories.")
+                return f"Removed {len(duplicate_ids)} duplicate memories."
         except Exception as e:
-            logging.error(f"Optimization failed: {e}")
-            return f"Error during optimization: {e}"
+            log.error(f"Optimization failed: {e}")
+            return "Memory cleanup failed."
 
     async def record_runtime_event(
         self,
@@ -530,10 +517,7 @@ class MemoryStore:
         latency_ms: int | None = None,
         payload: dict[str, Any] | None = None,
     ) -> None:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return
 
@@ -552,13 +536,10 @@ class MemoryStore:
                     json.dumps(payload or {}),
                 )
         except Exception as e:
-            logging.warning(f"Failed to record runtime event: {e}")
+            log.warning(f"Failed to record runtime event: {e}")
 
     async def get_ops_summary(self, window: str = "1h", failure_limit: int = 10) -> dict[str, Any]:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return {
                 "health": "offline",
@@ -569,33 +550,34 @@ class MemoryStore:
                 "top_failures": [],
             }
 
-        window_map = {"5m": "5 minutes", "1h": "1 hour", "24h": "24 hours"}
-        interval_text = window_map.get(window, "1 hour")
+        minutes = WINDOW_MINUTES.get(window, 60)
 
         try:
             async with pool.acquire() as conn:
                 stats = await conn.fetchrow(
-                    f'''
+                    '''
                     SELECT
                         COUNT(*)::int AS total_events,
                         COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0)::int AS ok_events,
                         COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0)::int AS error_count,
                         COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms), 0) AS p95_latency
                     FROM runtime_events
-                    WHERE created_at >= NOW() - INTERVAL '{interval_text}'
-                    '''
+                    WHERE created_at >= NOW() - make_interval(mins => $1::int)
+                    ''',
+                    minutes,
                 )
 
                 failures = await conn.fetch(
-                    f'''
+                    '''
                     SELECT component, event_type, COUNT(*)::int AS count
                     FROM runtime_events
                     WHERE status != 'ok'
-                      AND created_at >= NOW() - INTERVAL '{interval_text}'
+                      AND created_at >= NOW() - make_interval(mins => $1::int)
                     GROUP BY component, event_type
                     ORDER BY count DESC
-                    LIMIT $1
+                    LIMIT $2
                     ''',
+                    minutes,
                     failure_limit,
                 )
 
@@ -612,7 +594,7 @@ class MemoryStore:
                     "top_failures": [dict(row) for row in failures],
                 }
         except Exception as e:
-            logging.error(f"Failed to fetch ops summary: {e}")
+            log.error(f"Failed to fetch ops summary: {e}")
             return {
                 "health": "error",
                 "success_rate": 0,
@@ -630,10 +612,7 @@ class MemoryStore:
         session_id: str | None = None,
         context: dict[str, Any] | None = None,
     ) -> None:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return
 
@@ -651,7 +630,7 @@ class MemoryStore:
                     score,
                 )
         except Exception as e:
-            logging.warning(f"Failed to add predictive signal: {e}")
+            log.warning(f"Failed to add predictive signal: {e}")
 
     async def add_predicted_action(
         self,
@@ -663,10 +642,7 @@ class MemoryStore:
         metadata: dict[str, Any] | None = None,
         expires_in_minutes: int = 60,
     ) -> int | None:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return None
 
@@ -688,14 +664,11 @@ class MemoryStore:
                 )
                 return int(row["id"]) if row else None
         except Exception as e:
-            logging.warning(f"Failed to add predicted action: {e}")
+            log.warning(f"Failed to add predicted action: {e}")
             return None
 
     async def list_predicted_actions(self, user_id: str, limit: int = 5) -> list[dict[str, Any]]:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return []
 
@@ -716,14 +689,13 @@ class MemoryStore:
                 )
                 return [dict(row) for row in rows]
         except Exception as e:
-            logging.warning(f"Failed to list predicted actions: {e}")
+            log.warning(f"Failed to list predicted actions: {e}")
             return []
 
-    async def set_predicted_action_status(self, action_id: int, status: str) -> bool:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+    async def set_predicted_action_status(self, action_id: int, status: str, user_id: str | None = None) -> bool:
+        """Pass user_id whenever the id came from the model, so a guessed id
+        cannot change another user's row."""
+        pool = await self._pool()
         if not pool:
             return False
 
@@ -736,14 +708,15 @@ class MemoryStore:
                     '''
                     UPDATE predicted_actions
                     SET status = $2
-                    WHERE id = $1
+                    WHERE id = $1 AND ($3::text IS NULL OR user_id = $3)
                     ''',
                     action_id,
                     status,
+                    user_id,
                 )
                 return result.endswith("1")
         except Exception as e:
-            logging.warning(f"Failed to update predicted action status: {e}")
+            log.warning(f"Failed to update predicted action status: {e}")
             return False
 
     async def save_screen_context(
@@ -753,10 +726,7 @@ class MemoryStore:
         context: dict[str, Any],
         confidence: float,
     ) -> bool:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return False
 
@@ -774,14 +744,11 @@ class MemoryStore:
                 )
             return True
         except Exception as e:
-            logging.warning(f"Failed to save screen context: {e}")
+            log.warning(f"Failed to save screen context: {e}")
             return False
 
     async def get_latest_screen_context(self, session_id: str) -> dict[str, Any] | None:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return None
 
@@ -806,11 +773,10 @@ class MemoryStore:
                     try:
                         data["context_json"] = json.loads(raw_context)
                     except Exception:
-                        # Keep raw value if parsing fails; caller can still inspect payload.
                         pass
                 return data
         except Exception as e:
-            logging.warning(f"Failed to fetch latest screen context: {e}")
+            log.warning(f"Failed to fetch latest screen context: {e}")
             return None
 
     async def store_memory_entity(
@@ -821,10 +787,7 @@ class MemoryStore:
         confidence: float = 0.75,
         source: str = "assistant",
     ) -> bool:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return False
 
@@ -843,14 +806,11 @@ class MemoryStore:
                 )
             return True
         except Exception as e:
-            logging.warning(f"Failed to store memory entity: {e}")
+            log.warning(f"Failed to store memory entity: {e}")
             return False
 
     async def list_memory_entities(self, user_id: str, limit: int = 10) -> list[dict[str, Any]]:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return []
 
@@ -879,14 +839,11 @@ class MemoryStore:
                     items.append(item)
                 return items
         except Exception as e:
-            logging.warning(f"Failed to list memory entities: {e}")
+            log.warning(f"Failed to list memory entities: {e}")
             return []
 
     async def list_marketplace_skills(self) -> list[dict[str, Any]]:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return []
 
@@ -901,14 +858,11 @@ class MemoryStore:
                 )
                 return [dict(row) for row in rows]
         except Exception as e:
-            logging.warning(f"Failed to list marketplace skills: {e}")
+            log.warning(f"Failed to list marketplace skills: {e}")
             return []
 
     async def set_skill_enabled(self, skill_id: str, enabled: bool) -> bool:
-        pool = self._get_pool()
-        if not pool:
-            await self.init()
-            pool = self._get_pool()
+        pool = await self._pool()
         if not pool:
             return False
 
@@ -933,20 +887,15 @@ class MemoryStore:
                     )
                 return result.endswith("1")
         except Exception as e:
-            logging.warning(f"Failed to set skill enabled: {e}")
+            log.warning(f"Failed to set skill enabled: {e}")
             return False
 
-# Global instance
 memory_store = MemoryStore()
 
-# ═══════════════════════════════════════════════════════════════════════
-#  MEMORY TOOLS (Exposed to the Agent)
-# ═══════════════════════════════════════════════════════════════════════
 
 def _get_user_id(context: RunContext) -> str:
-    """Extract user identity from LiveKit context, fallback to default."""
+    """Identity of the first remote participant, which is the user."""
     try:
-        # Get the identity of the first remote participant (the user)
         for p in context.room.remote_participants.values():
             return p.identity or "default_user"
     except Exception:
@@ -965,7 +914,7 @@ async def save_memory(
     Use this when the user tells you something you should remember for future conversations.
     """
     user_id = _get_user_id(context)
-    
+
     success = await memory_store.save_memory(user_id, content, category)
     if success:
         return f"Successfully remembered: '{content}'."
@@ -978,7 +927,7 @@ async def recall_memory(
     query: str
 ) -> str:
     """
-    Search past memories based on a keyword or topic. 
+    Search past memories based on a keyword or topic.
     Use this when the user asks something like 'What did you remember about X?' or 'What's my name?'.
     Leave query empty or generic if you just want to recall recent context.
     """
@@ -1004,11 +953,9 @@ async def optimize_memories(
     context: RunContext,  # type: ignore
 ) -> str:
     """
-    Run self-maintenance on your memory store. 
-    Use this autonomously when you feel your memory is getting cluttered or redundant.
+    Remove near-duplicate memories for this user.
     """
-    result = await memory_store.optimize_memory_store()
-    return result
+    return await memory_store.optimize_memory_store(_get_user_id(context))
 
 
 @function_tool()
@@ -1041,7 +988,9 @@ async def respond_to_predicted_action(
     status: str,
 ) -> str:
     """Accept, dismiss, or mark execution for a suggested action."""
-    ok = await memory_store.set_predicted_action_status(action_id=action_id, status=status)
+    ok = await memory_store.set_predicted_action_status(
+        action_id=action_id, status=status, user_id=_get_user_id(context)
+    )
     return "Updated predictive action." if ok else "Could not update predictive action."
 
 
@@ -1077,7 +1026,7 @@ async def save_structured_memory(
     content_json: str,
     confidence: float = 0.75,
 ) -> str:
-    """Save Memory 2.0 structured entity (Fact, Preference, Goal, Task, Relationship, etc.)."""
+    """Save a structured memory entity (fact, preference, goal, task, relationship)."""
     user_id = _get_user_id(context)
     try:
         content = json.loads(content_json)
@@ -1101,7 +1050,7 @@ async def list_structured_memory(
     context: RunContext,  # type: ignore
     limit: int = 10,
 ) -> str:
-    """List latest Memory 2.0 entities for this user."""
+    """List the latest structured memory entities for this user."""
     user_id = _get_user_id(context)
     entities = await memory_store.list_memory_entities(user_id=user_id, limit=max(1, min(limit, 50)))
     if not entities:

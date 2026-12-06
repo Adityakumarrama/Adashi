@@ -1,8 +1,13 @@
-import logging
 import asyncio
+import logging
 import re
 from typing import Optional
-from livekit.agents import function_tool, RunContext
+
+from livekit.agents import RunContext, function_tool
+
+from security import UnsafeURL, check_public_url, literal_keys, untrusted
+
+log = logging.getLogger("adashi.ui")
 
 try:
     from pywinauto import Desktop, Application
@@ -17,35 +22,71 @@ try:
 except ImportError:
     PLAYWRIGHT_AVAILABLE = False
 
+try:
+    import psutil
+except Exception:
+    psutil = None
+
 _playwright = None
 _playwright_browser = None
 _playwright_context = None
 _playwright_page = None
 _playwright_lock = asyncio.Lock()
 
-# Safety Blacklist - Prevent the AI from interacting with sensitive or destructive interfaces
+# Windows the agent must never read or drive. Titles are easy to spoof (a
+# terminal tab can be renamed), so the owning process is checked as well.
 RESTRICTED_WINDOWS = [
     "task manager",
     "command prompt",
     "windows powershell",
     "settings",
     "registry editor",
-    "administrator", # Usually catches elevated prompts
+    "administrator",
 ]
+RESTRICTED_PROCESSES = {
+    "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "wt.exe",
+    "conhost.exe", "openconsole.exe", "taskmgr.exe", "regedit.exe", "mmc.exe",
+    "credentialuibroker.exe", "keepass.exe", "keepassxc.exe", "1password.exe",
+    "bitwarden.exe",
+}
+RESTRICTED_MESSAGE = "Access to that window is restricted for safety reasons."
+
 
 def is_safe_window(title: str) -> bool:
     title_lower = title.lower()
-    for restricted in RESTRICTED_WINDOWS:
-        if restricted in title_lower:
-            return False
-    return True
+    return not any(restricted in title_lower for restricted in RESTRICTED_WINDOWS)
+
+
+def _is_restricted(win) -> bool:
+    """Check the window actually resolved, not the title the model asked for."""
+    if not is_safe_window(win.window_text() or ""):
+        return True
+    if psutil is None:
+        return True
+    try:
+        name = psutil.Process(win.element_info.process_id).name().lower()
+    except Exception:
+        return True  # owner unknown: fail closed
+    return name in RESTRICTED_PROCESSES
+
+
+async def _block_private_navigation(route) -> None:
+    request = route.request
+    if request.is_navigation_request():
+        try:
+            await asyncio.to_thread(check_public_url, request.url)
+        except UnsafeURL as exc:
+            log.warning("Blocked browser navigation: %s", exc)
+            await route.abort("blockedbyclient")
+            return
+    await route.continue_()
 
 
 async def _ensure_browser_page():
     global _playwright, _playwright_browser, _playwright_context, _playwright_page
 
     if not PLAYWRIGHT_AVAILABLE:
-        raise RuntimeError("Browser automation is unavailable — playwright is not installed.")
+        raise RuntimeError("Browser automation is unavailable: playwright is not installed.")
 
     async with _playwright_lock:
         if _playwright_page is not None:
@@ -54,6 +95,8 @@ async def _ensure_browser_page():
         _playwright = await async_playwright().start()
         _playwright_browser = await _playwright.chromium.launch(headless=False)
         _playwright_context = await _playwright_browser.new_context(viewport={"width": 1400, "height": 900})
+        # Covers redirects and link clicks, not just the first URL.
+        await _playwright_context.route("**/*", _block_private_navigation)
         _playwright_page = await _playwright_context.new_page()
         return _playwright_page
 
@@ -64,23 +107,21 @@ async def list_active_windows(context: RunContext, dummy: str = "") -> str: # ty
     Use this to find the exact title of an application before inspecting its UI.
     """
     if not PYWINAUTO_AVAILABLE:
-        return "UI automation is unavailable — pywinauto is not installed."
+        return "UI automation is unavailable: pywinauto is not installed."
         
     def _get_windows():
         windows = Desktop(backend="uia").windows(visible_only=True)
-        return [w.window_text() for w in windows if w.window_text()]
+        return [w.window_text() for w in windows if w.window_text() and not _is_restricted(w)]
 
     try:
         titles = await asyncio.to_thread(_get_windows)
         if not titles:
             return "No active windows found."
         
-        safe_titles = [t for t in titles if is_safe_window(t)]
-        
-        logging.info(f"Listed {len(safe_titles)} active windows.")
-        return "Active Windows:\n- " + "\n- ".join(safe_titles)
+        log.info("Listed %d active windows", len(titles))
+        return "Active Windows:\n- " + "\n- ".join(titles)
     except Exception as e:
-        logging.error(f"Error listing windows: {e}")
+        log.error(f"Error listing windows: {e}")
         return f"Failed to list windows: {str(e)}"
 
 
@@ -91,11 +132,13 @@ async def inspect_active_window(context: RunContext, max_elements: int = 60) -> 
     This is the fastest way to understand what is on the user's screen right now.
     """
     if not PYWINAUTO_AVAILABLE:
-        return "UI automation is unavailable — pywinauto is not installed."
+        return "UI automation is unavailable: pywinauto is not installed."
 
     def _inspect_active() -> str:
         try:
             win = Desktop(backend="uia").active_window()
+            if _is_restricted(win):
+                return RESTRICTED_MESSAGE
             title = win.window_text() or "(untitled window)"
 
             controls = win.descendants()
@@ -148,12 +191,11 @@ async def inspect_window_ui(context: RunContext, window_title: str) -> str: # ty
 
     def _inspect():
         try:
-            # Connect to the app based on a fuzzy title match
             app = Application(backend="uia").connect(title_re=f".*{re.escape(window_title)}.*", timeout=2)
             dlg = app.top_window()
-            
-            # Performance Optimization: Use a single traversal to find all common interactive types
-            # instead of calling .descendants() 4 separate times.
+            if _is_restricted(dlg):
+                return RESTRICTED_MESSAGE
+
             interesting_types = ["Button", "Edit", "TabItem", "MenuItem", "Hyperlink"]
             controls = []
             for ct in interesting_types:
@@ -161,7 +203,6 @@ async def inspect_window_ui(context: RunContext, window_title: str) -> str: # ty
                        
             elements = []
             for c in controls:
-                # Filter for visible and enabled elements only to reduce noise
                 try:
                     if not c.is_visible() or not c.is_enabled():
                         continue
@@ -169,13 +210,11 @@ async def inspect_window_ui(context: RunContext, window_title: str) -> str: # ty
                     continue
 
                 text = c.window_text()
-                # Fallback to Automation ID if text is empty
                 if not text:
                     text = c.element_info.auto_id
                 if text:
                     elements.append(f"[{c.element_info.control_type}] {text}")
             
-            # Deduplicate while preserving order
             seen = set()
             unique_elements = []
             for e in elements:
@@ -186,7 +225,7 @@ async def inspect_window_ui(context: RunContext, window_title: str) -> str: # ty
             if not unique_elements:
                 return f"Could not find any standard buttons or edit fields in '{window_title}'."
                 
-            logging.info(f"Inspected UI for '{window_title}'.")
+            log.info(f"Inspected UI for '{window_title}'.")
             return f"UI Elements in '{window_title}':\n- " + "\n- ".join(unique_elements[:50])
         except ElementNotFoundError:
             return f"Could not find any window matching '{window_title}'."
@@ -220,17 +259,14 @@ async def interact_with_ui(context: RunContext, window_title: str, control_name:
         try:
             app = Application(backend="uia").connect(title_re=f".*{re.escape(window_title)}.*", timeout=2)
             dlg = app.top_window()
-            
-            # Bring window to front
+            if _is_restricted(dlg):
+                return RESTRICTED_MESSAGE
             dlg.set_focus()
             
-            # Find the control using fuzzy matching on title or auto_id
             if not control_name:
-                # If no control name is provided, target the main window itself
                 control = dlg
             else:
                 try:
-                    # Optimized child window search with strict timeout
                     control = dlg.child_window(title_re=f".*{re.escape(control_name)}.*", control_type="Button")
                     if not control.exists():
                         control = dlg.child_window(title_re=f".*{re.escape(control_name)}.*", control_type="Edit")
@@ -244,12 +280,11 @@ async def interact_with_ui(context: RunContext, window_title: str, control_name:
                         return f"Could not find control '{control_name}' in window '{window_title}'. Try inspecting the UI again."
                 
             if action == "click":
-                # Try UIA invoke pattern first, fallback to generic click
                 try:
                     control.invoke()
                 except Exception:
                     control.click_input()
-                logging.info(f"Clicked '{control_name}' in '{window_title}'")
+                log.info(f"Clicked '{control_name}' in '{window_title}'")
                 return f"Successfully clicked '{control_name}'."
                 
             elif action == "type":
@@ -257,7 +292,7 @@ async def interact_with_ui(context: RunContext, window_title: str, control_name:
                     return "You must provide text_input for the 'type' action."
                 control.set_focus()
                 
-                # Try instant programmatic text injection first to prevent keystroke stutter/lag
+                # set_text is instant; type_keys is the slow fallback for controls without it
                 try:
                     if hasattr(control, 'set_text'):
                         control.set_text(text_input)
@@ -266,10 +301,9 @@ async def interact_with_ui(context: RunContext, window_title: str, control_name:
                     else:
                         raise AttributeError("No instant text method")
                 except Exception:
-                    # Fallback to emulating physical keystrokes (with pauses to prevent duplicate chars)
-                    control.type_keys(text_input, with_spaces=True, set_foreground=False, pause=0.01)
+                    control.type_keys(literal_keys(text_input), with_spaces=True, set_foreground=False, pause=0.01)
                     
-                logging.info(f"Typed into '{control_name}' in '{window_title}'")
+                log.info(f"Typed into '{control_name}' in '{window_title}'")
                 return f"Successfully typed '{text_input}' into '{control_name}'."
                 
         except Exception as e:
@@ -284,15 +318,18 @@ async def browse_open_url(context: RunContext, url: str) -> str:  # type: ignore
     Open a URL in an automated browser session and wait until the page is ready.
     """
     try:
-        page = await _ensure_browser_page()
         target = url.strip()
-        if not target.startswith("http://") and not target.startswith("https://"):
+        if not target.startswith(("http://", "https://")):
             target = "https://" + target
+        await asyncio.to_thread(check_public_url, target)
 
+        page = await _ensure_browser_page()
         await page.goto(target, wait_until="domcontentloaded", timeout=30000)
         title = await page.title()
-        logging.info(f"Opened URL in automation browser: {target}")
+        log.info(f"Opened URL in automation browser: {target}")
         return f"Opened {target}. Page title: {title}"
+    except UnsafeURL as exc:
+        return f"Refused to open that URL: {exc}."
     except PlaywrightTimeoutError:
         return f"Timed out while opening {url}."
     except Exception as e:
@@ -303,7 +340,7 @@ async def browse_open_url(context: RunContext, url: str) -> str:  # type: ignore
 async def browse_snapshot(context: RunContext, max_chars: int = 3000) -> str:  # type: ignore
     """
     Capture a readable text snapshot of the current automated browser page.
-    Use this to let Adashi understand what is visible on a website.
+    Use this to understand what is visible on a website.
     """
     try:
         page = await _ensure_browser_page()
@@ -328,7 +365,7 @@ async def browse_snapshot(context: RunContext, max_chars: int = 3000) -> str:  #
         if max_chars > 12000:
             max_chars = 12000
 
-        return f"Page: {title}\nURL: {url}\nSnapshot:\n{trimmed[:max_chars]}"
+        return f"Page: {title}\nURL: {url}\nSnapshot:\n" + untrusted("web", trimmed[:max_chars])
     except Exception as e:
         return f"Failed to capture browser snapshot: {str(e)}"
 
