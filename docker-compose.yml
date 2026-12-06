@@ -14,8 +14,9 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    # Loopback only: a token from this UI drives an agent with desktop access.
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - NODE_ENV=production
       - NEXT_PUBLIC_LIVEKIT_URL=${NEXT_PUBLIC_LIVEKIT_URL:-${LIVEKIT_URL}}

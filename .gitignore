@@ -1,12 +1,11 @@
-# ── Logs ──
 *.log
 
-# ── Secrets ──
+# Secrets
 .env
 .env.local
 .env.*.local
 
-# ── Python ──
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -17,25 +16,21 @@ venv/
 dist/
 build/
 
-# ── Node / Frontend ──
+# Frontend
 frontend/node_modules/
 frontend/.next/
 frontend/out/
 
-# ── WhatsApp persistent data ──
+# WhatsApp session (equivalent to a logged-in device)
 whatsapp_data/
 
-# ── IDE ──
+# Editors and OS
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# ── OS ──
 Thumbs.db
 .DS_Store
 
-# ── Models (large files) ──
 models/
-
 LearnSphere789/
