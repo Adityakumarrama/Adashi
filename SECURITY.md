@@ -42,6 +42,7 @@ vulnerability") instead of a public issue.
 | Model changes another user's suggested action by guessing an id | Updates scoped to the caller's `user_id` | `memory.set_predicted_action_status` |
 | `%` and `_` in memory search widening the match | Escaped LIKE pattern | `memory._like_pattern` |
 | Keeping personal data forever | All content tables pruned after the retention window | `memory.RETENTION_TABLES` |
+| Call audio, transcripts and logs copied to LiveKit Cloud | Session recording off (`record=False`), which LiveKit enables by default | `agent.py` |
 | Secrets or message text in logs | Typed messages and search queries are not logged; failures are logged by type | `agent.py`, `tools.py` |
 | Known-vulnerable dependencies | pip-audit and npm audit in CI; Next.js at 15.5.29 or later | `.github/workflows/ci.yml` |
 | A compromised container | Both images run as non-root; `.dockerignore` keeps `.env` files out | `Dockerfile.worker`, `frontend/Dockerfile` |

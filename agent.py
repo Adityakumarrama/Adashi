@@ -350,14 +350,20 @@ async def entrypoint(ctx: agents.JobContext):
     # LiveKit leaves video off unless asked. When on, the user's newest camera
     # or screen-share track is sampled (about 1 fps while they speak, 0.3 fps
     # otherwise) and sent to the model; nothing is sent until they share.
-    room_kwargs = {}
+    start_kwargs = {}
     if VIDEO_INPUT:
         if hasattr(room_io, "RoomOptions"):
-            room_kwargs["room_options"] = room_io.RoomOptions(video_input=True)
+            start_kwargs["room_options"] = room_io.RoomOptions(video_input=True)
         else:  # LiveKit 1.2.x
-            room_kwargs["room_input_options"] = room_io.RoomInputOptions(video_enabled=True)
+            start_kwargs["room_input_options"] = room_io.RoomInputOptions(video_enabled=True)
 
-    await session.start(room=ctx.room, agent=agent, **room_kwargs)
+    # LiveKit records by default: audio, transcript, traces and logs go to
+    # LiveKit Cloud when the project has recording on. Conversations stay in
+    # our own Postgres, under our retention window, instead.
+    if "record" in inspect.signature(AgentSession.start).parameters:
+        start_kwargs["record"] = False
+
+    await session.start(room=ctx.room, agent=agent, **start_kwargs)
 
     asyncio.create_task(_persist_worker())
 

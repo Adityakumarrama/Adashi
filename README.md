@@ -136,7 +136,8 @@ LiveKit room  <---->  agent worker (agent.py, Gemini realtime)
 - **Data handling.** Every table holding user content is pruned after
   `ADASHI_MEMORY_RETENTION_DAYS`. Typed messages and search queries are not
   written to logs. Screen and camera frames go to Gemini only while you share;
-  Adashi does not store them. Fonts are self-hosted, so opening the UI sends nothing to
+  Adashi does not store them. LiveKit's session recording is switched off, so
+  audio, transcripts and logs are not uploaded to LiveKit Cloud. Fonts are self-hosted, so opening the UI sends nothing to
   Google.
 - **Supply chain and build.** CI runs the unit tests, bandit, pip-audit and npm
   audit. Both container images run as non-root and keep `.env` files out.
